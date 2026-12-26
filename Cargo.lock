@@ -4027,9 +4027,11 @@ name = "mistralrs-agent-eval"
 version = "0.10.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "jsonschema",
  "mistralrs",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tokio",

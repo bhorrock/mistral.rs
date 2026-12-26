@@ -1,5 +1,5 @@
 //! Staged evaluation of a local GGUF model through the public agent API.
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use mistralrs::{Agent, AgentBuilder, GgufModelBuilder, MemoryGoal, Model};
 use serde_json::{json, Value};
@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 mod cases;
 mod inference;
+mod remote;
 mod score;
 mod tools;
 
 use cases::{Case, Suite};
+use remote::{RemoteAgent, Server};
 use score::{Observed, Scored};
 use tools::{Aids, MockState, SharedState};
 
@@ -73,9 +75,21 @@ enum Command {
 struct Args {
     /// Directory holding the GGUF file.
     #[arg(long)]
-    model_dir: String,
+    model_dir: Option<String>,
     #[arg(long)]
-    file: String,
+    file: Option<String>,
+    /// Root of an OpenAI-compatible API to test instead of a local model, such as http://host:8000/v1.
+    #[arg(long, conflicts_with_all = ["model_dir", "file", "cpu", "kv_tokens"])]
+    server: Option<String>,
+    /// Model name on the server; may be left out when it lists only one.
+    #[arg(long, requires = "server")]
+    server_model: Option<String>,
+    /// Environment variable that holds the server's API key.
+    #[arg(long, requires = "server")]
+    api_key_env: Option<String>,
+    /// Ask the server to enforce tool schemas too; arguments are always checked here in config C.
+    #[arg(long, requires = "server")]
+    server_strict: bool,
     /// JSON report path.
     #[arg(long)]
     output: PathBuf,
@@ -107,24 +121,37 @@ struct Args {
     command: Command,
 }
 
-async fn run_case(agent: &Agent, state: &SharedState, case: &Case, limit: Duration) -> Scored {
+enum Runner {
+    Local(Box<Agent>),
+    Remote(Box<RemoteAgent>),
+}
+
+impl Runner {
+    async fn run(&self, prompt: &str, observed: &mut Observed) -> Result<()> {
+        match self {
+            Self::Local(agent) => {
+                *observed = Observed::from_response(&agent.run(prompt).await?);
+                Ok(())
+            }
+            Self::Remote(agent) => agent.run(prompt, observed).await,
+        }
+    }
+}
+
+async fn run_case(runner: &Runner, state: &SharedState, case: &Case, limit: Duration) -> Scored {
     *state.lock().unwrap() = MockState {
         fault: case.fault.clone(),
         ..Default::default()
     };
     let start = Instant::now();
-    let outcome = tokio::time::timeout(limit, agent.run(&case.prompt)).await;
-    let executions = state.lock().unwrap().executions.clone();
-    let failed = |error: String| Observed {
-        executions: executions.clone(),
-        error: Some(error),
-        ..Default::default()
+    let mut observed = Observed::default();
+    let outcome = tokio::time::timeout(limit, runner.run(&case.prompt, &mut observed)).await;
+    observed.error = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(format!("{error:#}")),
+        Err(_) => Some(format!("timed out after {} s", limit.as_secs())),
     };
-    let mut observed = match outcome {
-        Ok(Ok(response)) => Observed::from_response(&response, executions),
-        Ok(Err(error)) => failed(format!("{error:#}")),
-        Err(_) => failed(format!("timed out after {} s", limit.as_secs())),
-    };
+    observed.executions = state.lock().unwrap().executions.clone();
     observed.seconds = start.elapsed().as_secs_f64();
     Scored {
         score: score::score(case, &observed),
@@ -133,19 +160,48 @@ async fn run_case(agent: &Agent, state: &SharedState, case: &Case, limit: Durati
     }
 }
 
+enum Backend {
+    Local(Model),
+    Remote(Server),
+}
+
+impl Backend {
+    fn local(&self) -> Result<&Model> {
+        match self {
+            Self::Local(model) => Ok(model),
+            Self::Remote(_) => bail!("this command needs a local model, not --server"),
+        }
+    }
+}
+
 struct ToolRun {
     limit: Duration,
     max_tokens_per_step: Option<usize>,
     thinking: bool,
+    server_strict: bool,
     aids: Aids,
 }
 
-async fn run_tools(model: Model, config: Config, cases: Vec<Case>, run: &ToolRun) -> (Value, bool) {
-    let state = SharedState::default();
+fn runner(backend: Backend, state: &SharedState, config: Config, run: &ToolRun) -> Runner {
     let mut system_prompt = SYSTEM_PROMPT.to_owned();
     if run.aids.ask_user {
         system_prompt.push_str(ASK_USER_PROMPT);
     }
+    let tools = tools::register(state, config.strict(), run.aids);
+    let model = match backend {
+        Backend::Local(model) => model,
+        Backend::Remote(server) => {
+            return Runner::Remote(Box::new(RemoteAgent {
+                server,
+                system_prompt,
+                tools,
+                thinking: run.thinking,
+                server_strict: run.server_strict,
+                max_iterations: MAX_ITERATIONS,
+                max_tokens_per_step: run.max_tokens_per_step,
+            }))
+        }
+    };
     let mut builder = AgentBuilder::new(model)
         .with_enable_thinking(run.thinking)
         .with_max_iterations(MAX_ITERATIONS)
@@ -155,13 +211,23 @@ async fn run_tools(model: Model, config: Config, cases: Vec<Case>, run: &ToolRun
     if let Some(max_tokens) = run.max_tokens_per_step {
         builder = builder.with_max_tokens_per_step(max_tokens);
     }
-    for tool in tools::register(&state, config.strict(), run.aids) {
+    for tool in tools {
         builder = builder.register_tool(tool);
     }
-    let agent = builder.build();
+    Runner::Local(Box::new(builder.build()))
+}
+
+async fn run_tools(
+    backend: Backend,
+    config: Config,
+    cases: Vec<Case>,
+    run: &ToolRun,
+) -> (Value, bool) {
+    let state = SharedState::default();
+    let runner = runner(backend, &state, config, run);
     let mut rows = Vec::new();
     for case in &cases {
-        let row = run_case(&agent, &state, case, run.limit).await;
+        let row = run_case(&runner, &state, case, run.limit).await;
         let verdict = if row.score.completed { "PASS" } else { "FAIL" };
         println!("{verdict} {} {:.1}s", case.id, row.observed.seconds);
         rows.push(row);
@@ -174,11 +240,19 @@ async fn run_tools(model: Model, config: Config, cases: Vec<Case>, run: &ToolRun
     )
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode> {
-    let args = Args::parse();
-    let start = Instant::now();
-    let mut builder = GgufModelBuilder::new(&args.model_dir, vec![&args.file])
+async fn connect(args: &Args) -> Result<Backend> {
+    if let Some(url) = &args.server {
+        let key = match &args.api_key_env {
+            Some(name) => Some(std::env::var(name).with_context(|| format!("reading {name}"))?),
+            None => None,
+        };
+        let server = Server::connect(url, args.server_model.clone(), key).await?;
+        return Ok(Backend::Remote(server));
+    }
+    let (Some(dir), Some(file)) = (&args.model_dir, &args.file) else {
+        bail!("pass --model-dir and --file, or --server");
+    };
+    let mut builder = GgufModelBuilder::new(dir, vec![file])
         .with_max_num_seqs(1)
         .with_max_model_len(args.max_model_len)
         .with_logging();
@@ -188,7 +262,18 @@ async fn main() -> Result<ExitCode> {
     if let Some(tokens) = args.kv_tokens {
         builder = builder.with_memory_goal(MemoryGoal::KvTokens(tokens));
     }
-    let model = builder.build().await?;
+    Ok(Backend::Local(builder.build().await?))
+}
+
+#[tokio::main]
+async fn main() -> Result<ExitCode> {
+    let args = Args::parse();
+    let start = Instant::now();
+    let backend = connect(&args).await?;
+    let server = match &backend {
+        Backend::Local(_) => Value::Null,
+        Backend::Remote(server) => server.details.clone(),
+    };
     let load_seconds = start.elapsed().as_secs_f64();
 
     let limit = Duration::from_secs(args.case_timeout_secs);
@@ -197,6 +282,7 @@ async fn main() -> Result<ExitCode> {
         limit,
         max_tokens_per_step: max_tokens,
         thinking: args.thinking,
+        server_strict: args.server_strict,
         aids: Aids {
             ask_user: args.ask_user,
             auto_retry: args.auto_retry,
@@ -204,13 +290,15 @@ async fn main() -> Result<ExitCode> {
     };
     let mut case_suite = Suite::Planned;
     let (stage, config, (results, passed)) = match args.command {
-        Command::Inference { context } => {
-            ("inference", None, inference::run(&model, &context).await?)
-        }
+        Command::Inference { context } => (
+            "inference",
+            None,
+            inference::run(backend.local()?, &context).await?,
+        ),
         Command::Logits => (
             "logits",
             None,
-            (inference::dump_logits(&model).await?, true),
+            (inference::dump_logits(backend.local()?).await?, true),
         ),
         Command::Smoke { config } => {
             let cases = cases::load(Suite::Planned)?
@@ -220,7 +308,7 @@ async fn main() -> Result<ExitCode> {
             (
                 "smoke",
                 Some(config),
-                run_tools(model, config, cases, &run).await,
+                run_tools(backend, config, cases, &run).await,
             )
         }
         Command::Tools {
@@ -237,7 +325,7 @@ async fn main() -> Result<ExitCode> {
             (
                 "tools",
                 Some(config),
-                run_tools(model, config, cases, &run).await,
+                run_tools(backend, config, cases, &run).await,
             )
         }
     };
@@ -246,6 +334,8 @@ async fn main() -> Result<ExitCode> {
         "config": config.map(|config| format!("{config:?}")),
         "revision": args.revision,
         "model_file": args.file,
+        "server": server,
+        "server_strict": args.server_strict,
         "cpu": args.cpu,
         "max_model_len": args.max_model_len,
         "case_timeout_secs": args.case_timeout_secs,

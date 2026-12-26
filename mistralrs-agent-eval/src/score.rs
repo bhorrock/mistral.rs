@@ -1,5 +1,5 @@
 //! Scoring that keeps syntax, schema validity and meaning separate.
-use mistralrs::{AgentResponse, AgentStopReason};
+use mistralrs::{AgentResponse, AgentStopReason, CalledFunction};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -43,42 +43,65 @@ pub struct Observed {
 }
 
 impl Observed {
-    pub fn from_response(response: &AgentResponse, executions: Vec<Execution>) -> Self {
+    pub fn from_response(response: &AgentResponse) -> Self {
         let mut observed = Self {
-            executions,
             final_text: response.final_response.clone(),
             finished: response.stop_reason == AgentStopReason::TextResponse,
             iterations: response.iterations,
             ..Default::default()
         };
         for (step, item) in response.steps.iter().enumerate() {
-            observed.prompt_tokens += item.response.usage.prompt_tokens;
-            observed.completion_tokens += item.response.usage.completion_tokens;
             if let Some(choice) = item.response.choices.first() {
-                observed.texts.extend(choice.message.content.clone());
-                observed
-                    .reasoning
-                    .extend(choice.message.reasoning_content.clone());
-                observed.truncated |= choice.finish_reason == LENGTH_LIMIT;
+                observed.record_reply(
+                    choice.message.content.clone(),
+                    choice.message.reasoning_content.clone(),
+                    &choice.finish_reason,
+                    item.response.usage.prompt_tokens,
+                    item.response.usage.completion_tokens,
+                );
             }
             for (call, result) in item.tool_calls.iter().zip(&item.tool_results) {
-                let arguments = serde_json::from_str::<Value>(&call.function.arguments);
-                let error = match (&arguments, schema_for(&call.function.name)) {
-                    (Err(error), _) => Some(error.to_string()),
-                    (_, None) => Some("unknown tool".to_owned()),
-                    (Ok(arguments), Some(schema)) => schema_error(&schema, arguments),
-                };
-                observed.emitted.push(Emitted {
-                    step,
-                    name: call.function.name.clone(),
-                    raw_arguments: call.function.arguments.clone(),
-                    schema_error: error,
-                    result: result.result.clone(),
-                });
+                observed.record_call(step, &call.function, result.result.clone());
             }
         }
         observed.finished &= !observed.truncated;
         observed
+    }
+
+    pub fn record_reply(
+        &mut self,
+        text: Option<String>,
+        reasoning: Option<String>,
+        finish_reason: &str,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    ) {
+        self.texts.extend(text);
+        self.reasoning.extend(reasoning);
+        self.truncated |= finish_reason == LENGTH_LIMIT;
+        self.prompt_tokens += prompt_tokens;
+        self.completion_tokens += completion_tokens;
+    }
+
+    pub fn record_call(
+        &mut self,
+        step: usize,
+        call: &CalledFunction,
+        result: Result<String, String>,
+    ) {
+        let arguments = serde_json::from_str::<Value>(&call.arguments);
+        let schema_error = match (&arguments, schema_for(&call.name)) {
+            (Err(error), _) => Some(error.to_string()),
+            (_, None) => Some("unknown tool".to_owned()),
+            (Ok(arguments), Some(schema)) => schema_error(&schema, arguments),
+        };
+        self.emitted.push(Emitted {
+            step,
+            name: call.name.clone(),
+            raw_arguments: call.arguments.clone(),
+            schema_error,
+            result,
+        });
     }
 }
 

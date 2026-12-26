@@ -11,9 +11,13 @@ anyhow.workspace = true
 clap.workspace = true
 jsonschema = { version = "=0.33.0", default-features = false }
 mistralrs.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
 
 [features]
 metal = ["mistralrs/metal"]
