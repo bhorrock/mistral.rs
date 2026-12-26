@@ -274,14 +274,16 @@ mod tests {
             },
         }];
         let mut bytes = (0u8..=127).map(|b| vec![b]).collect::<Vec<_>>();
-        let eos = bytes.len() as u32;
+        let eos = u32::try_from(bytes.len()).unwrap();
         for tag in ["<eos>", "<function", "</function>", "<param", "</param>"] {
             let mut marked = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
             marked.extend_from_slice(tag.as_bytes());
             bytes.push(marked);
         }
-        let trie =
-            toktrie::TokTrie::from(&toktrie::TokRxInfo::new(bytes.len() as u32, eos), &bytes);
+        let trie = toktrie::TokTrie::from(
+            &toktrie::TokRxInfo::new(u32::try_from(bytes.len()).unwrap(), eos),
+            &bytes,
+        );
         let env: toktrie::TokEnv = Arc::new(GreedyEnv { trie: trie.clone() });
         let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
         let mut grammar = MiniCpm5Parser.required_tool_call_grammar(&tools);
