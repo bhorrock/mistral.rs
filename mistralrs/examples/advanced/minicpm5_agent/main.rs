@@ -31,11 +31,23 @@ async fn main() -> Result<()> {
         builder = builder.with_chat_template(template);
     }
     let model = builder.build().await?;
+    let mut tool = get_calibration_code_tool_with_callback();
+    tool.0.function.strict = Some(true);
+    if let Some(parameters) = tool.0.function.parameters.as_mut() {
+        parameters.insert("additionalProperties".into(), serde_json::json!(false));
+        if let Some(channel) = parameters
+            .get_mut("properties")
+            .and_then(|p| p.get_mut("channel"))
+        {
+            channel["minimum"] = serde_json::json!(7);
+            channel["maximum"] = serde_json::json!(7);
+        }
+    }
     let agent = AgentBuilder::new(model)
         .with_enable_thinking(false)
         .with_max_iterations(4)
         .with_system_prompt("Use the registered tool to obtain the actual calibration code. After receiving the tool result, answer with the code and do not call the tool again.")
-        .register_tool(get_calibration_code_tool_with_callback())
+        .register_tool(tool)
         .build();
     let response = agent
         .run("Call get_calibration_code with channel 7, then report its exact calibration code.")

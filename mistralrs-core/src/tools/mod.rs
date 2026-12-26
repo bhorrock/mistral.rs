@@ -4,6 +4,7 @@ mod request;
 mod response;
 pub(crate) mod state;
 pub(crate) mod strategy;
+mod xml_schema;
 
 use candle_core::Result;
 pub(crate) use parsers::ToolCallFormat;
@@ -250,6 +251,11 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((Some(message.to_string()), Vec::new()));
         }
+        let native_xml = self.preferred_format == Some(ToolCallFormat::MiniCpm5)
+            || parsers::qwen::contains_xml_call(message);
+        let strict_wire_types = native_xml
+            || self.preferred_format == Some(ToolCallFormat::Qwen)
+            || message.contains(QWEN_TOOL_CALL_OPEN);
         let extracted = if self.preferred_format == Some(ToolCallFormat::MiniCpm5) {
             parsers::minicpm5::extract(message)
                 .map(|(calls, text)| (Value::Array(calls).to_string(), text))
@@ -315,7 +321,7 @@ impl ToolCallingMatcher {
         };
 
         if let Some(tools) = self.tools.as_deref() {
-            coerce_arguments_by_schema(tools, &mut calls)?;
+            coerce_arguments_by_schema(tools, &mut calls, native_xml, strict_wire_types)?;
         }
 
         // Filter out hallucinated tool names.
@@ -401,6 +407,8 @@ fn qwen_more_calls_possible(text: &str) -> bool {
 fn coerce_arguments_by_schema(
     tools: &[crate::Tool],
     calls: &mut [ToolCallResponse],
+    native_xml: bool,
+    strict_wire_types: bool,
 ) -> anyhow::Result<()> {
     for call in calls.iter_mut() {
         let Some(tool) = tools
@@ -427,6 +435,15 @@ fn coerce_arguments_by_schema(
             let Value::String(raw) = value else {
                 continue;
             };
+            if tool.function.strict == Some(true) && strict_wire_types {
+                // JSON already has types. Coerce only native XML fields.
+                if native_xml {
+                    if let Some(schema) = properties.get(key) {
+                        *value = xml_schema::coerce_strict_xml_value(raw, schema);
+                    }
+                }
+                continue;
+            }
             let param_type = properties
                 .get(key)
                 .and_then(|property| property.get("type"))
@@ -506,6 +523,46 @@ mod tests {
                 strict: None,
             },
         }
+    }
+
+    #[test]
+    fn strict_xml_and_qwen_json_preserve_invalid_types_for_validation() {
+        let mut tool = test_tool("invoke");
+        tool.function.strict = Some(true);
+        tool.function.parameters = Some(
+            serde_json::from_value(json!({
+                "type":"object", "required":["enabled","label"],
+                "properties":{"enabled":{"type":"boolean"},"label":{"type":"string"}}
+            }))
+            .unwrap(),
+        );
+        let tools = [tool];
+        let matcher = ToolCallingMatcher::new_with_format(
+            ToolChoice::Auto,
+            Some(&tools),
+            Some(ToolCallFormat::MiniCpm5),
+        )
+        .unwrap();
+        let calls = matcher.get_call(r#"<function name="invoke"><param name="enabled">maybe</param><param name="label">null</param></function>"#).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"enabled":"maybe","label":"null"}));
+        assert!(tools[0]
+            .function
+            .validate_strict_arguments(&calls[0].function.arguments)
+            .is_err());
+        let matcher = ToolCallingMatcher::new_with_format(
+            ToolChoice::Auto,
+            Some(&tools),
+            Some(ToolCallFormat::Qwen),
+        )
+        .unwrap();
+        let calls = matcher.get_call(r#"<tool_call>{"name":"invoke","arguments":{"enabled":"false","label":"null"}}</tool_call>"#).unwrap();
+        let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+        assert_eq!(args, json!({"enabled":"false","label":"null"}));
+        assert!(tools[0]
+            .function
+            .validate_strict_arguments(&calls[0].function.arguments)
+            .is_err());
     }
 
     #[test]

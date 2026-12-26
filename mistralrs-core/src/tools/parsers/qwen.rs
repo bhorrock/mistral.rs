@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
 use super::ToolFormatParser;
+use crate::tools::xml_schema::XmlSchemaGrammars;
 use crate::Tool;
 
 static QWEN_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -32,21 +33,25 @@ impl ToolFormatParser for QwenParser {
     }
 
     fn tool_call_grammar(&self, tools: &[Tool], _text: &str) -> TopLevelGrammar {
-        crate::tools::grammar::build_json_format_grammar(
-            qwen_tool_call_lark(tools, false),
+        let mut values = XmlSchemaGrammars::default();
+        let lark = qwen_tool_call_lark(tools, false, &mut values);
+        values.append_to(crate::tools::grammar::build_json_format_grammar(
+            lark,
             tools,
             "arguments",
             false,
-        )
+        ))
     }
 
     fn required_tool_call_grammar(&self, tools: &[Tool]) -> TopLevelGrammar {
-        crate::tools::grammar::build_json_format_grammar(
-            qwen_tool_call_lark(tools, true),
+        let mut values = XmlSchemaGrammars::default();
+        let lark = qwen_tool_call_lark(tools, true, &mut values);
+        values.append_to(crate::tools::grammar::build_json_format_grammar(
+            lark,
             tools,
             "arguments",
             false,
-        )
+        ))
     }
 
     fn parse(&self, message: &str) -> Result<Option<String>> {
@@ -61,7 +66,11 @@ impl ToolFormatParser for QwenParser {
     }
 }
 
-fn qwen_tool_call_lark(tools: &[Tool], include_wrapper: bool) -> String {
+fn qwen_tool_call_lark(
+    tools: &[Tool],
+    include_wrapper: bool,
+    values: &mut XmlSchemaGrammars,
+) -> String {
     // Parallel calls arrive as consecutive <tool_call> blocks, so the grammar stays open for more
     let start = if include_wrapper {
         r#"start: "<tool_call>" (json_call | xml_call) ("\n"? "<tool_call>" (json_call | xml_call))*"#
@@ -88,7 +97,7 @@ xml_param_value: (xml_param_text | xml_param_lt)*
 xml_param_text: /[^<]+/
 xml_param_lt: {}
 {}"#,
-        qwen_xml_function_rules(tools),
+        qwen_xml_function_rules(tools, values),
         xml_param_lt_rule(),
         qwen_xml_generic_rules(tools),
     )
@@ -114,6 +123,13 @@ fn xml_param_lt_rule() -> String {
 struct QwenToolCall {
     name: String,
     arguments: Value,
+}
+
+pub(in crate::tools) fn contains_xml_call(message: &str) -> bool {
+    let re = QWEN_REGEX
+        .get_or_init(|| Regex::new(r"(?s)<tool_call>(?P<inner>.*?)</tool_call>").unwrap());
+    re.captures_iter(message)
+        .any(|c| c["inner"].trim_start().starts_with(FUNCTION_OPEN))
 }
 
 fn parse_qwen_tool_calls(message: &str) -> Result<Option<String>> {
@@ -204,13 +220,13 @@ fn qwen_xml_param_value(raw: &str) -> Value {
     Value::String(value.to_string())
 }
 
-fn qwen_xml_function_rules(tools: &[Tool]) -> String {
+fn qwen_xml_function_rules(tools: &[Tool], values: &mut XmlSchemaGrammars) -> String {
     let mut rules = Vec::new();
     let mut branches = Vec::new();
 
     for (tool_idx, tool) in tools.iter().enumerate() {
         let branch = format!("qwen_xml_tool_{tool_idx}");
-        let args = qwen_xml_args_rule(tool_idx, tool, &mut rules);
+        let args = qwen_xml_args_rule(tool_idx, tool, &mut rules, values);
         let opener = lark_string(&format!("<function={}>", tool.function.name));
         rules.push(format!(
             "{branch}: {opener} \"\\n\"? {args} \"</function>\""
@@ -227,7 +243,12 @@ fn qwen_xml_function_rules(tools: &[Tool]) -> String {
     rules.join("\n")
 }
 
-fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> String {
+fn qwen_xml_args_rule(
+    tool_idx: usize,
+    tool: &Tool,
+    rules: &mut Vec<String>,
+    values: &mut XmlSchemaGrammars,
+) -> String {
     let args_rule = format!("qwen_xml_args_{tool_idx}");
     let Some(parameters) = tool.function.parameters.as_ref() else {
         rules.push(format!("{args_rule}: qwen_xml_generic_params"));
@@ -257,8 +278,14 @@ fn qwen_xml_args_rule(tool_idx: usize, tool: &Tool, rules: &mut Vec<String>) -> 
     for (prop_idx, name) in property_names.iter().enumerate() {
         let pair = format!("qwen_xml_arg_{tool_idx}_{prop_idx}");
         let opener = lark_string(&format!("<parameter={name}>"));
+        let value = values.value_rule(
+            &format!("xml_value_{tool_idx}_{prop_idx}"),
+            &properties[name],
+            tool.function.strict == Some(true),
+            "xml_param_value",
+        );
         rules.push(format!(
-            "{pair}: {opener} \"\\n\"? xml_param_value \"</parameter>\" \"\\n\"?"
+            "{pair}: {opener} \"\\n\"? {value} \"</parameter>\" \"\\n\"?"
         ));
         if required.contains(name.as_str()) {
             required_pairs.push(pair);
@@ -451,6 +478,49 @@ print(1 < 2)
         let lark = grammar.grammars[0].lark_grammar.as_ref().unwrap();
         assert!(lark.contains("\"<parameter=code>\" \"\\n\"? xml_param_value \"</parameter>\""));
         assert!(!lark.contains("\"\\n</parameter>\""));
+    }
+
+    #[test]
+    fn strict_xml_and_json_branches_share_scalar_constraints() {
+        let tool = crate::Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "move".into(),
+                description: None,
+                strict: Some(true),
+                parameters: Some(
+                    serde_json::from_value(json!({
+                        "type":"object", "required":["speed"],
+                        "properties":{"speed":{"type":"integer","minimum":1,"maximum":8}},
+                        "additionalProperties":false
+                    }))
+                    .unwrap(),
+                ),
+            },
+        };
+        let grammar = QwenParser.required_tool_call_grammar(&[tool]);
+        let trie = wrapper_token_trie();
+        let env: toktrie::TokEnv = Arc::new(GreedyTokenizerEnv { trie: trie.clone() });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let accepts = |body: &str| {
+            let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar.clone()));
+            let wire = format!("<tool_call>{body}</tool_call>");
+            for token in trie.greedy_tokenize(wire.as_bytes()) {
+                if !matcher.compute_mask().unwrap().is_allowed(token) {
+                    return false;
+                }
+                matcher.consume_token(token).unwrap();
+            }
+            matcher.is_accepting().unwrap()
+        };
+        assert!(accepts(
+            "<function=move><parameter=speed>7</parameter></function>"
+        ));
+        assert!(!accepts(
+            "<function=move><parameter=speed>9</parameter></function>"
+        ));
+        assert!(accepts(r#"{"name":"move","arguments":{"speed":7}}"#));
+        assert!(!accepts(r#"{"name":"move","arguments":{"speed":9}}"#));
     }
 
     #[test]
