@@ -14,6 +14,8 @@ use super::ToolFormatParser;
 use crate::tools::xml_schema::XmlSchemaGrammars;
 use crate::Tool;
 
+const RAW_VALUE_RULE: &str = "xml_param_value";
+
 static QWEN_REGEX: OnceLock<Regex> = OnceLock::new();
 
 const FUNCTION_OPEN: &str = "<function=";
@@ -280,12 +282,18 @@ fn qwen_xml_args_rule(
         let opener = lark_string(&format!("<parameter={name}>"));
         let value = values.value_rule(
             &format!("xml_value_{tool_idx}_{prop_idx}"),
-            &properties[name],
-            tool.function.strict == Some(true),
-            "xml_param_value",
+            name,
+            &tool.function,
+            RAW_VALUE_RULE,
         );
+        // Qwen wraps values in newlines; the raw text rule already absorbs the closing one.
+        let value_end = if value == RAW_VALUE_RULE {
+            ""
+        } else {
+            r#""\n"? "#
+        };
         rules.push(format!(
-            "{pair}: {opener} \"\\n\"? {value} \"</parameter>\" \"\\n\"?"
+            "{pair}: {opener} \"\\n\"? {value} {value_end}\"</parameter>\" \"\\n\"?"
         ));
         if required.contains(name.as_str()) {
             required_pairs.push(pair);
@@ -491,7 +499,11 @@ print(1 < 2)
                 parameters: Some(
                     serde_json::from_value(json!({
                         "type":"object", "required":["speed"],
-                        "properties":{"speed":{"type":"integer","minimum":1,"maximum":8}},
+                        "properties":{
+                            "speed":{"type":"integer","minimum":1,"maximum":8},
+                            "path":{"type":"array","items":{"type":"integer"}},
+                            "gait":{"type":"string","enum":["walk","trot"]}
+                        },
                         "additionalProperties":false
                     }))
                     .unwrap(),
@@ -518,6 +530,17 @@ print(1 < 2)
         ));
         assert!(!accepts(
             "<function=move><parameter=speed>9</parameter></function>"
+        ));
+        for (key, value) in [("speed", "7"), ("path", "[1, 2]"), ("gait", "trot")] {
+            assert!(
+                accepts(&format!(
+                    "<function=move>\n<parameter={key}>\n{value}\n</parameter>\n</function>"
+                )),
+                "{key}"
+            );
+        }
+        assert!(!accepts(
+            "<function=move><parameter=path>['1']</parameter></function>"
         ));
         assert!(accepts(r#"{"name":"move","arguments":{"speed":7}}"#));
         assert!(!accepts(r#"{"name":"move","arguments":{"speed":9}}"#));

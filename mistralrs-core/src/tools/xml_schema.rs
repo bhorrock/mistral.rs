@@ -5,6 +5,9 @@
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use mistralrs_mcp::Function;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+
+const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
 
 #[derive(Default)]
 pub(crate) struct XmlSchemaGrammars {
@@ -17,13 +20,17 @@ impl XmlSchemaGrammars {
     pub(crate) fn value_rule(
         &mut self,
         name: &str,
-        schema: &Value,
-        strict: bool,
+        key: &str,
+        function: &Function,
         fallback: &str,
     ) -> String {
-        if !strict {
+        let parameters = function.parameters.as_ref();
+        let schema = parameters
+            .and_then(|parameters| parameters.get("properties"))
+            .and_then(|properties| properties.get(key));
+        let (Some(schema), Some(true)) = (schema, function.strict) else {
             return fallback.to_owned();
-        }
+        };
 
         let ty = schema.get("type").and_then(Value::as_str);
         // String enums and constants are *raw XML text*. Restrict only when
@@ -51,6 +58,18 @@ impl XmlSchemaGrammars {
             }
             // An unsupported enum should not accidentally become a different
             // lexical language; the full validator checks it at execution.
+        }
+
+        if matches!(ty, Some("array" | "object")) {
+            let Some(container) = container_schema(schema, parameters) else {
+                return fallback.to_owned();
+            };
+            self.subgrammars.push(GrammarWithLexer {
+                name: Some(name.to_owned()),
+                json_schema: Some(container),
+                ..Default::default()
+            });
+            return format!("@{name}");
         }
 
         let Some(ty @ ("integer" | "number" | "boolean" | "null")) = ty else {
@@ -91,6 +110,33 @@ impl XmlSchemaGrammars {
     pub(crate) fn append_to(self, mut grammar: TopLevelGrammar) -> TopLevelGrammar {
         grammar.grammars.extend(self.subgrammars);
         grammar
+    }
+}
+
+/// A self-contained copy of a list or object schema, or `None` if a reference would dangle.
+fn container_schema(schema: &Value, root: Option<&HashMap<String, Value>>) -> Option<Value> {
+    let mut container = schema.as_object()?.clone();
+    for key in DEFINITION_KEYS {
+        if let Some(definitions) = root.and_then(|root| root.get(key)) {
+            container.entry(key).or_insert_with(|| definitions.clone());
+        }
+    }
+    // Leave keywords llguidance cannot express to the runtime validator.
+    container.insert("x-guidance".into(), json!({"lenient": true}));
+    let container = Value::Object(container);
+    references_resolve(&container, &container).then_some(container)
+}
+
+fn references_resolve(value: &Value, root: &Value) -> bool {
+    match value {
+        Value::Object(object) => object.iter().all(|(key, value)| match value.as_str() {
+            Some(reference) if key == "$ref" => reference
+                .strip_prefix('#')
+                .is_some_and(|pointer| root.pointer(pointer).is_some()),
+            _ => references_resolve(value, root),
+        }),
+        Value::Array(items) => items.iter().all(|item| references_resolve(item, root)),
+        _ => true,
     }
 }
 
@@ -150,20 +196,15 @@ mod tests {
 
     #[test]
     fn native_subgrammars_constrain_xml_values() {
+        let function = strict_function(json!({
+            "channel": {"type":"integer","minimum":1,"maximum":8},
+            "enabled": {"type":"boolean"},
+            "mode": {"type":"string","enum":["walk","stop"]}
+        }));
         let mut values = XmlSchemaGrammars::default();
-        let channel = values.value_rule(
-            "xml_channel",
-            &json!({"type":"integer","minimum":1,"maximum":8}),
-            true,
-            "raw",
-        );
-        let enabled = values.value_rule("xml_enabled", &json!({"type":"boolean"}), true, "raw");
-        let mode = values.value_rule(
-            "xml_mode",
-            &json!({"type":"string","enum":["walk","stop"]}),
-            true,
-            "raw",
-        );
+        let channel = values.value_rule("xml_channel", "channel", &function, "raw");
+        let enabled = values.value_rule("xml_enabled", "enabled", &function, "raw");
+        let mode = values.value_rule("xml_mode", "mode", &function, "raw");
         let grammar = values.finish(format!(r#"start: "<channel>" {channel} "</channel>" "<enabled>" {enabled} "</enabled>" "<mode>" {mode} "</mode>""#));
         let mut bytes = (0u8..=127).map(|b| vec![b]).collect::<Vec<_>>();
         let eos = bytes.len() as u32;
@@ -201,19 +242,37 @@ mod tests {
         }
     }
 
-    fn coerce(raw: &str, schema: Value) -> Value {
-        let function = Function {
+    fn strict_function(properties: Value) -> Function {
+        let required = properties.as_object().unwrap().keys().collect::<Vec<_>>();
+        Function {
             name: "invoke".into(),
             description: None,
             strict: Some(true),
             parameters: serde_json::from_value(json!({
                 "type": "object",
-                "required": ["value", "other"],
-                "properties": {"value": schema, "other": {"type": "string"}},
+                "required": required,
+                "properties": properties,
                 "$defs": {"count": {"type": "integer"}, "label": {"type": "string"}}
             }))
             .unwrap(),
-        };
+        }
+    }
+
+    #[test]
+    fn unresolvable_container_references_fall_back() {
+        let function = strict_function(json!({
+            "good": {"type":"array","items":{"$ref":"#/$defs/count"}},
+            "bad": {"type":"array","items":{"$ref":"#/$defs/missing"}},
+            "external": {"type":"array","items":{"$ref":"https://example.invalid/x"}}
+        }));
+        let mut values = XmlSchemaGrammars::default();
+        assert_eq!(values.value_rule("v", "good", &function, "raw"), "@v");
+        assert_eq!(values.value_rule("v", "bad", &function, "raw"), "raw");
+        assert_eq!(values.value_rule("v", "external", &function, "raw"), "raw");
+    }
+
+    fn coerce(raw: &str, schema: Value) -> Value {
+        let function = strict_function(json!({"value": schema, "other": {"type": "string"}}));
         coerce_strict_xml_value(raw, "value", &function)
     }
 
