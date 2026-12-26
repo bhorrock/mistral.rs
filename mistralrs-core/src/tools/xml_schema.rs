@@ -3,7 +3,8 @@
 //! syntax. XML strings deliberately use raw literals, not JSON quoted strings.
 //! Unsupported constraints remain runtime validation responsibilities.
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
-use serde_json::{Map, Value};
+use mistralrs_mcp::Function;
+use serde_json::{json, Map, Value};
 
 #[derive(Default)]
 pub(crate) struct XmlSchemaGrammars {
@@ -93,22 +94,45 @@ impl XmlSchemaGrammars {
     }
 }
 
+// Only these root keys are kept, so sibling requirements cannot reject a lone argument.
+const SHARED_SCHEMA_KEYS: [&str; 4] = ["$schema", "$defs", "definitions", "properties"];
+
 /// Convert raw XML text for a strict tool. Never turn invalid booleans into
 /// false, or the string "null" into null. Invalid lexical values are preserved
 /// so the runtime JSON Schema validator can reject them.
-pub(crate) fn coerce_strict_xml_value(raw: &str, schema: &Value) -> Value {
+pub(crate) fn coerce_strict_xml_value(raw: &str, key: &str, function: &Function) -> Value {
+    let text = Value::String(raw.into());
+    let schema = function
+        .parameters
+        .as_ref()
+        .and_then(|parameters| parameters.get("properties"))
+        .and_then(|properties| properties.get(key));
+    let Some(schema) = schema else {
+        return text;
+    };
     match schema.get("type").and_then(Value::as_str) {
-        Some("integer" | "number" | "boolean" | "null" | "array" | "object") => {
-            serde_json::from_str(raw.trim()).unwrap_or_else(|_| Value::String(raw.into()))
-        }
-        _ => Value::String(raw.into()),
+        Some("integer" | "number" | "boolean" | "null" | "array" | "object") => {}
+        Some(_) => return text,
+        // Unions, references and untyped enums: text wins whenever the schema allows it.
+        None if argument_is_valid(&text, key, function) => return text,
+        None => {}
     }
+    serde_json::from_str(raw.trim()).unwrap_or(text)
+}
+
+fn argument_is_valid(value: &Value, key: &str, function: &Function) -> bool {
+    let mut function = function.clone();
+    if let Some(parameters) = function.parameters.as_mut() {
+        parameters.retain(|name, _| SHARED_SCHEMA_KEYS.contains(&name.as_str()));
+    }
+    function
+        .validate_strict_arguments(&json!({ key: value }).to_string())
+        .is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use std::sync::Arc;
 
     struct GreedyEnv(toktrie::TokTrie);
@@ -177,27 +201,55 @@ mod tests {
         }
     }
 
+    fn coerce(raw: &str, schema: Value) -> Value {
+        let function = Function {
+            name: "invoke".into(),
+            description: None,
+            strict: Some(true),
+            parameters: serde_json::from_value(json!({
+                "type": "object",
+                "required": ["value", "other"],
+                "properties": {"value": schema, "other": {"type": "string"}},
+                "$defs": {"count": {"type": "integer"}, "label": {"type": "string"}}
+            }))
+            .unwrap(),
+        };
+        coerce_strict_xml_value(raw, "value", &function)
+    }
+
     #[test]
     fn strict_coercion_preserves_invalid_inputs_for_the_validator() {
-        assert_eq!(
-            coerce_strict_xml_value("maybe", &json!({"type":"boolean"})),
-            json!("maybe")
-        );
-        assert_eq!(
-            coerce_strict_xml_value("false", &json!({"type":"boolean"})),
-            json!(false)
-        );
-        assert_eq!(
-            coerce_strict_xml_value("null", &json!({"type":"string"})),
-            json!("null")
-        );
-        assert_eq!(
-            coerce_strict_xml_value("[1,2]", &json!({"type":"array"})),
-            json!([1, 2])
-        );
-        assert_eq!(
-            coerce_strict_xml_value("7", &json!({"type":"integer"})),
-            json!(7)
-        );
+        for (raw, schema, expected) in [
+            ("maybe", json!({"type":"boolean"}), json!("maybe")),
+            ("false", json!({"type":"boolean"}), json!(false)),
+            ("null", json!({"type":"string"}), json!("null")),
+            ("[1,2]", json!({"type":"array"}), json!([1, 2])),
+            ("7", json!({"type":"integer"}), json!(7)),
+        ] {
+            assert_eq!(coerce(raw, schema.clone()), expected, "{raw} {schema}");
+        }
+    }
+
+    #[test]
+    fn strict_coercion_types_unions_references_and_untyped_enums() {
+        let nullable = json!({"type":["integer","null"]});
+        let any_of = json!({"anyOf":[{"type":"integer"},{"type":"null"}]});
+        for (raw, schema, expected) in [
+            ("7", nullable.clone(), json!(7)),
+            ("null", nullable.clone(), json!(null)),
+            ("seven", nullable, json!("seven")),
+            ("7", any_of.clone(), json!(7)),
+            ("null", any_of, json!(null)),
+            ("1", json!({"enum":[1,2]}), json!(1)),
+            ("1", json!({"enum":["1",1]}), json!("1")),
+            ("true", json!({"const":true}), json!(true)),
+            ("7", json!({"$ref":"#/$defs/count"}), json!(7)),
+            ("7", json!({"$ref":"#/$defs/label"}), json!("7")),
+            ("7", json!({"type":["string","integer"]}), json!("7")),
+            ("null", json!({"type":["string","null"]}), json!("null")),
+            ("7", json!({}), json!("7")),
+        ] {
+            assert_eq!(coerce(raw, schema.clone()), expected, "{raw} {schema}");
+        }
     }
 }

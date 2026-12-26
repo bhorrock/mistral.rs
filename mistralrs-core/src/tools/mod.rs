@@ -440,9 +440,7 @@ fn coerce_arguments_by_schema(
             if tool.function.strict == Some(true) && strict_wire_types {
                 // JSON already has types. Coerce only native XML fields.
                 if native_xml {
-                    if let Some(schema) = properties.get(key) {
-                        *value = xml_schema::coerce_strict_xml_value(raw, schema);
-                    }
+                    *value = xml_schema::coerce_strict_xml_value(raw, key, &tool.function);
                 }
                 continue;
             }
@@ -565,6 +563,37 @@ mod tests {
             .function
             .validate_strict_arguments(&calls[0].function.arguments)
             .is_err());
+    }
+
+    #[test]
+    fn strict_minicpm5_accepts_nullable_arguments() {
+        let mut tool = test_tool("invoke");
+        tool.function.strict = Some(true);
+        tool.function.parameters = Some(
+            serde_json::from_value(json!({
+                "type":"object", "required":["channel"],
+                "properties":{"channel":{"type":["integer","null"]}}
+            }))
+            .unwrap(),
+        );
+        let tools = [tool];
+        let matcher = ToolCallingMatcher::new_with_format(
+            ToolChoice::Auto,
+            Some(&tools),
+            Some(ToolCallFormat::MiniCpm5),
+        )
+        .unwrap();
+        for (raw, accepted) in [("7", true), ("null", true), ("seven", false)] {
+            let calls = matcher
+                .get_call(&format!(
+                    r#"<function name="invoke"><param name="channel">{raw}</param></function>"#
+                ))
+                .unwrap();
+            let result = tools[0]
+                .function
+                .validate_strict_arguments(&calls[0].function.arguments);
+            assert_eq!(result.is_ok(), accepted, "{raw}");
+        }
     }
 
     #[test]
