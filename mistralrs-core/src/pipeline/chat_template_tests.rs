@@ -108,7 +108,10 @@ fn detects_tool_call_format_from_template() {
         ),
         ("<｜tool▁call▁begin｜>function", ToolCallFormat::DeepSeek),
         ("<tool_call>{{ tool }}</tool_call>", ToolCallFormat::Qwen),
-        (r#"<function name="x"><param name="y"></param></function><tool_response>"#, ToolCallFormat::MiniCpm5),
+        (
+            r#"<function name="x"><param name="y"></param></function><tool_response>"#,
+            ToolCallFormat::MiniCpm5,
+        ),
         (
             "<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>",
             ToolCallFormat::Flint,

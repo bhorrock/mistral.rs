@@ -392,6 +392,14 @@ pub(super) fn execute_custom_tool(
         }
     };
 
+    if let Err(error) = cb_with_tool
+        .tool
+        .function
+        .validate_strict_arguments(&tc.function.arguments)
+    {
+        return error_result(error);
+    }
+
     match &cb_with_tool.callback {
         ToolCallbackKind::Text(callback) => match callback(&tc.function, ctx) {
             Ok(content) => ToolResult {

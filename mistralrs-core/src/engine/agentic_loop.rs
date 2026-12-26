@@ -1089,10 +1089,32 @@ fn do_http_tool(
     tc: &ToolCallResponse,
     url: &str,
 ) -> (NormalRequest, AgenticToolCallData, Vec<File>) {
+    let validation = request
+        .tools
+        .as_ref()
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|tool| tool.function.name == tc.function.name)
+        })
+        .map(|tool| {
+            tool.function
+                .validate_strict_arguments(&tc.function.arguments)
+        })
+        .transpose();
     let messages = get_messages_mut(&mut request);
     append_assistant_tool_call(messages, tc);
 
-    let result = tool_dispatch::execute_http_tool(tc, url);
+    let result = match validation {
+        Ok(_) => tool_dispatch::execute_http_tool(tc, url),
+        Err(error) => tool_dispatch::ToolResult {
+            content: serde_json::json!({"error": error.to_string(), "status":"invalid_arguments"})
+                .to_string(),
+            images: vec![],
+            video_frames: vec![],
+            files: vec![],
+        },
+    };
     let data = AgenticToolCallData::Custom {
         arguments: String::new(),
         content: result.content.clone(),

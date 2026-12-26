@@ -148,6 +148,7 @@
 //! ```
 
 pub mod client;
+mod schema_validation;
 pub mod tools;
 pub mod transport;
 pub mod types;

@@ -669,6 +669,23 @@ impl Agent {
     async fn execute_tool_async(&self, tool_call: &ToolCallResponse) -> ToolResult {
         let tool_name = &tool_call.function.name;
 
+        if let Some(tool) = self
+            .tools
+            .iter()
+            .find(|tool| tool.function.name == *tool_name)
+        {
+            if let Err(error) = tool
+                .function
+                .validate_strict_arguments(&tool_call.function.arguments)
+            {
+                return ToolResult {
+                    tool_call_id: tool_call.id.clone(),
+                    tool_name: tool_name.clone(),
+                    result: Err(error.to_string()),
+                };
+            }
+        }
+
         let result = match self.callbacks.get(tool_name) {
             Some(ToolCallbackType::Sync(callback)) => {
                 // Run sync callback in spawn_blocking to not block async runtime

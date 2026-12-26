@@ -1,7 +1,8 @@
 //! MiniCPM5 XML function calls (no outer tool_call wrapper).
 //! Keep argument values as strings: ToolCallMatcher applies the tool schema.
+use crate::tools::xml_schema::XmlSchemaGrammars;
 use candle_core::Result;
-use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
+use llguidance::api::TopLevelGrammar;
 use serde_json::{json, Map, Value};
 
 use super::{ToolCallFormat, ToolFormatParser};
@@ -120,6 +121,7 @@ fn literal(value: &str) -> String {
 }
 
 fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
+    let mut values = XmlSchemaGrammars::default();
     let mut rules = Vec::new();
     let mut branches = Vec::new();
     for (i, tool) in tools.iter().enumerate() {
@@ -135,10 +137,16 @@ fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object)
         {
-            for (j, key) in properties.keys().enumerate() {
+            for (j, (key, schema)) in properties.iter().enumerate() {
                 let rule = format!("param_{i}_{j}");
+                let value = values.value_rule(
+                    &format!("xml_value_{i}_{j}"),
+                    schema,
+                    tool.function.strict == Some(true),
+                    "value?",
+                );
                 rules.push(format!(
-                    "{rule}: WS? \"<param\" {} value? \"</param>\"",
+                    "{rule}: WS? \"<param\" {} {value} \"</param>\"",
                     literal(&format!(" name=\"{key}\">"))
                 ));
                 if required_keys.is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(key))) {
@@ -183,10 +191,7 @@ WS: /[ \t\r\n]+/
         branches.join(" | "),
         rules.join("\n")
     );
-    TopLevelGrammar {
-        grammars: vec![GrammarWithLexer::from_lark(lark)],
-        max_tokens: None,
-    }
+    values.finish(lark)
 }
 
 #[cfg(test)]
@@ -217,10 +222,10 @@ mod tests {
             function: Function {
                 name: "lookup".into(),
                 description: None,
-                strict: None,
+                strict: Some(true),
                 parameters: Some(
                     serde_json::from_value(json!({
-                        "type": "object", "properties": {"channel": {"type": "integer"}},
+                        "type": "object", "properties": {"channel": {"type": "integer","minimum":1,"maximum":8}},
                         "required": ["channel"]
                     }))
                     .unwrap(),
@@ -239,7 +244,7 @@ mod tests {
         let env: toktrie::TokEnv = Arc::new(GreedyEnv { trie: trie.clone() });
         let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
         let mut grammar = MiniCpm5Parser.required_tool_call_grammar(&tools);
-        super::super::specialize_minicpm5_grammar(&mut grammar, &trie);
+        super::super::specialize_tool_call_grammar(&mut grammar, &trie);
         let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar));
         for _ in 0..2 {
             for segment in [
@@ -265,7 +270,7 @@ mod tests {
             assert!(matcher.compute_mask().unwrap().is_allowed(eos));
         }
         let mut continuation = MiniCpm5Parser.tool_call_grammar(&tools, PREFIX);
-        super::super::specialize_minicpm5_grammar(&mut continuation, &trie);
+        super::super::specialize_tool_call_grammar(&mut continuation, &trie);
         factory.create_parser(continuation).unwrap();
     }
 
