@@ -314,7 +314,7 @@ impl Llama {
         if cfg.num_attention_heads == 0
             || cfg.num_key_value_heads == 0
             || cfg.attention_head_dim() == 0
-            || cfg.attention_head_dim() % 2 != 0
+            || !cfg.attention_head_dim().is_multiple_of(2)
         {
             candle_core::bail!("Invalid Llama attention dimensions");
         }

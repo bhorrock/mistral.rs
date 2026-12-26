@@ -295,10 +295,9 @@ mod tests {
         let mode = values.value_rule("xml_mode", "mode", &function, "raw");
         let grammar = values.finish(format!(r#"start: "<channel>" {channel} "</channel>" "<enabled>" {enabled} "</enabled>" "<mode>" {mode} "</mode>""#));
         let mut bytes = (0u8..=127).map(|b| vec![b]).collect::<Vec<_>>();
-        let eos = bytes.len() as u32;
+        let eos = u32::try_from(bytes.len()).unwrap();
         bytes.push(Vec::new());
-        let trie =
-            toktrie::TokTrie::from(&toktrie::TokRxInfo::new(bytes.len() as u32, eos), &bytes);
+        let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(eos + 1, eos), &bytes);
         let env: toktrie::TokEnv = Arc::new(GreedyEnv(trie.clone()));
         let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
         let accepts = |s: &str| {
