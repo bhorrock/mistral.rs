@@ -333,13 +333,23 @@ pub struct Function {
     #[serde(alias = "arguments")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameters: Option<HashMap<String, Value>>,
-    /// When `true`, the tool's `parameters` JSON schema is enforced on the
-    /// generated arguments via constrained decoding (llguidance).
+    /// When `true`, constrain generated arguments with llguidance where the
+    /// wire format supports it, and validate arguments before registered tool
+    /// execution. XML formats currently constrain a subset during decoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strict: Option<bool>,
 }
 
 impl Function {
+    /// Validate strict arguments before executing a tool, including constraints
+    /// not represented in the model's native tool-call grammar.
+    pub fn validate_strict_arguments(&self, arguments: &str) -> anyhow::Result<()> {
+        if let Some(schema) = self.strict_parameters_schema() {
+            crate::schema_validation::validate(&schema, arguments)?;
+        }
+        Ok(())
+    }
+
     /// Returns the parameters as a JSON Schema [`Value`] when strict mode is
     /// enabled.  Returns `None` when strict is absent or `false`.
     pub fn strict_parameters_schema(&self) -> Option<Value> {

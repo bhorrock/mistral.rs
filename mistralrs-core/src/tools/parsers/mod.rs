@@ -15,7 +15,7 @@ mod liquid;
 mod llama;
 pub(super) mod minicpm5;
 mod mistral_nemo;
-mod qwen;
+pub(super) mod qwen;
 
 use candle_core::Result;
 use llguidance::api::TopLevelGrammar;
