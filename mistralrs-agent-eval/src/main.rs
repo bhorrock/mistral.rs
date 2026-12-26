@@ -1,7 +1,7 @@
 //! Staged evaluation of a local GGUF model through the public agent API.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mistralrs::{Agent, AgentBuilder, GgufModelBuilder, Model};
+use mistralrs::{Agent, AgentBuilder, GgufModelBuilder, MemoryGoal, Model};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -84,6 +84,12 @@ struct Args {
     max_model_len: usize,
     #[arg(long, default_value_t = 180)]
     case_timeout_secs: u64,
+    /// Limit generated tokens per agent step; unset leaves the agent's default.
+    #[arg(long)]
+    max_tokens_per_step: Option<usize>,
+    /// Limit the GPU KV cache to this many tokens; unset uses the library default.
+    #[arg(long)]
+    kv_tokens: Option<usize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -119,6 +125,7 @@ async fn run_tools(
     config: Config,
     cases: Vec<Case>,
     limit: Duration,
+    max_tokens_per_step: Option<usize>,
 ) -> (Value, bool) {
     let state = SharedState::default();
     let mut builder = AgentBuilder::new(model)
@@ -127,6 +134,9 @@ async fn run_tools(
         // Sequential execution keeps the log in the order the model asked for.
         .with_parallel_tool_execution(false)
         .with_system_prompt(SYSTEM_PROMPT);
+    if let Some(max_tokens) = max_tokens_per_step {
+        builder = builder.with_max_tokens_per_step(max_tokens);
+    }
     for tool in tools::register(&state, config.strict()) {
         builder = builder.register_tool(tool);
     }
@@ -157,10 +167,14 @@ async fn main() -> Result<ExitCode> {
     if args.cpu {
         builder = builder.with_force_cpu();
     }
+    if let Some(tokens) = args.kv_tokens {
+        builder = builder.with_memory_goal(MemoryGoal::KvTokens(tokens));
+    }
     let model = builder.build().await?;
     let load_seconds = start.elapsed().as_secs_f64();
 
     let limit = Duration::from_secs(args.case_timeout_secs);
+    let max_tokens = args.max_tokens_per_step;
     let (stage, config, (results, passed)) = match args.command {
         Command::Inference { context } => {
             ("inference", None, inference::run(&model, &context).await?)
@@ -178,7 +192,7 @@ async fn main() -> Result<ExitCode> {
             (
                 "smoke",
                 Some(config),
-                run_tools(model, config, cases, limit).await,
+                run_tools(model, config, cases, limit, max_tokens).await,
             )
         }
         Command::Tools { config, category } => {
@@ -190,7 +204,7 @@ async fn main() -> Result<ExitCode> {
             (
                 "tools",
                 Some(config),
-                run_tools(model, config, cases, limit).await,
+                run_tools(model, config, cases, limit, max_tokens).await,
             )
         }
     };
@@ -201,6 +215,9 @@ async fn main() -> Result<ExitCode> {
         "model_file": args.file,
         "cpu": args.cpu,
         "max_model_len": args.max_model_len,
+        "case_timeout_secs": args.case_timeout_secs,
+        "max_tokens_per_step": max_tokens,
+        "kv_tokens": args.kv_tokens,
         "load_seconds": load_seconds,
         "passed": passed,
         "results": results,

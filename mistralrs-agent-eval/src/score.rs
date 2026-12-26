@@ -9,6 +9,7 @@ use crate::tools::{schema_error, schema_for, Execution};
 
 pub const SEMANTIC_TARGET: f64 = 0.9;
 const NUMBER_TOLERANCE: f64 = 1e-6;
+const LENGTH_LIMIT: &str = "length";
 const ANY_OF: &str = "$any";
 const MARKUP: [&str; 4] = ["<function", "</function>", "<param", "</param>"];
 
@@ -29,6 +30,8 @@ pub struct Observed {
     pub texts: Vec<String>,
     pub final_text: Option<String>,
     pub finished: bool,
+    /// A reply hit the token limit, so it was probably repeating itself.
+    pub truncated: bool,
     pub iterations: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -50,6 +53,7 @@ impl Observed {
             observed.completion_tokens += item.response.usage.completion_tokens;
             if let Some(choice) = item.response.choices.first() {
                 observed.texts.extend(choice.message.content.clone());
+                observed.truncated |= choice.finish_reason == LENGTH_LIMIT;
             }
             for (call, result) in item.tool_calls.iter().zip(&item.tool_results) {
                 let arguments = serde_json::from_str::<Value>(&call.function.arguments);
@@ -67,6 +71,7 @@ impl Observed {
                 });
             }
         }
+        observed.finished &= !observed.truncated;
         observed
     }
 }
@@ -212,6 +217,7 @@ fn tally(rows: &[&Scored]) -> Value {
         "iterations": sum(|s| s.iterations),
         "retries": sum(|s| s.retries),
         "errors": rows.iter().filter(|row| row.observed.error.is_some()).count(),
+        "truncated": rows.iter().filter(|row| row.observed.truncated).count(),
         "seconds": rows.iter().map(|row| row.observed.seconds).sum::<f64>(),
     })
 }
