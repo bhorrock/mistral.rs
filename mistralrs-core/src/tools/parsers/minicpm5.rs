@@ -1,0 +1,328 @@
+//! MiniCPM5 XML function calls (no outer tool_call wrapper).
+//! Keep argument values as strings: ToolCallMatcher applies the tool schema.
+use candle_core::Result;
+use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
+use serde_json::{json, Map, Value};
+
+use super::{ToolCallFormat, ToolFormatParser};
+use crate::Tool;
+
+pub(super) const PREFIX: &str = "<function";
+pub(super) const OPEN: &str = "<function name=\"";
+const CLOSE: &str = "</function>";
+const PARAM: &str = "<param name=\"";
+const PARAM_CLOSE: &str = "</param>";
+
+pub struct MiniCpm5Parser;
+
+impl ToolFormatParser for MiniCpm5Parser {
+    fn could_be_tool_call(&self, text: &str) -> bool {
+        text.contains(OPEN)
+            || text
+                .rfind(PREFIX)
+                .is_some_and(|pos| OPEN.starts_with(&text[pos..]))
+    }
+
+    fn format(&self) -> ToolCallFormat {
+        ToolCallFormat::MiniCpm5
+    }
+
+    fn parse(&self, message: &str) -> Result<Option<String>> {
+        Ok(extract(message).map(|(calls, _)| Value::Array(calls).to_string()))
+    }
+
+    fn tool_call_grammar(&self, tools: &[Tool], text: &str) -> TopLevelGrammar {
+        grammar(tools, if text.ends_with(PREFIX) { 1 } else { 0 })
+    }
+
+    fn required_tool_call_grammar(&self, tools: &[Tool]) -> TopLevelGrammar {
+        grammar(tools, 2)
+    }
+}
+
+// Strictly scan one attribute and closing tag; do not interpret XML entities
+// or nested tags as executable calls. CDATA is consumed before looking for tags.
+fn attribute(text: &str) -> Option<(&str, &str)> {
+    let (name, rest) = text.split_once("\">")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((name, rest))
+}
+
+fn function(text: &str) -> Option<(Value, &str)> {
+    let (name, mut rest) = attribute(text.strip_prefix(OPEN)?)?;
+    let mut args = Map::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(CLOSE) {
+            return Some((json!({"name": name, "arguments": args}), after));
+        }
+        let (key, value) = attribute(rest.strip_prefix(PARAM)?)?;
+        let (value, after) = if let Some(cdata) = value.strip_prefix("<![CDATA[") {
+            let (value, next) = cdata.split_once("]]>")?;
+            (value, next.strip_prefix(PARAM_CLOSE)?)
+        } else {
+            let (value, next) = value.split_once(PARAM_CLOSE)?;
+            if value.contains(['<', '&']) {
+                return None;
+            }
+            (value, next)
+        };
+        if args
+            .insert(key.into(), Value::String(value.into()))
+            .is_some()
+        {
+            return None;
+        }
+        rest = after;
+    }
+}
+
+/// Extract all complete calls and preserve surrounding assistant content.
+/// An incomplete or malformed call invalidates the batch, rather than
+/// executing an earlier subset or interpreting tags inside a CDATA value.
+pub(in crate::tools) fn extract(message: &str) -> Option<(Vec<Value>, String)> {
+    let mut rest = message;
+    let mut calls = Vec::new();
+    let mut content = String::new();
+    while let Some(pos) = rest.find(OPEN) {
+        content.push_str(&rest[..pos]);
+        let (call, after) = function(&rest[pos..])?;
+        calls.push(call);
+        rest = after;
+    }
+    if calls.is_empty()
+        || rest
+            .rfind(PREFIX)
+            .is_some_and(|pos| OPEN.starts_with(&rest[pos..]))
+    {
+        return None;
+    }
+    content.push_str(rest);
+    Some((calls, content))
+}
+
+pub(in crate::tools) fn more_calls_possible(text: &str) -> bool {
+    let Some(pos) = text.rfind(CLOSE) else {
+        return false;
+    };
+    let tail = text[pos + CLOSE.len()..].trim_start();
+    tail.is_empty() || OPEN.starts_with(tail) || tail.starts_with(OPEN)
+}
+
+fn literal(value: &str) -> String {
+    serde_json::to_string(value).expect("JSON string")
+}
+
+fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
+    let mut rules = Vec::new();
+    let mut branches = Vec::new();
+    for (i, tool) in tools.iter().enumerate() {
+        let branch = format!("minicpm5_call_{i}");
+        let name = literal(&format!("{}\">", tool.function.name));
+        let mut required = Vec::new();
+        let mut optional = Vec::new();
+        let schema = tool.function.parameters.as_ref();
+        let required_keys = schema
+            .and_then(|s| s.get("required"))
+            .and_then(Value::as_array);
+        if let Some(properties) = schema
+            .and_then(|s| s.get("properties"))
+            .and_then(Value::as_object)
+        {
+            for (j, key) in properties.keys().enumerate() {
+                let rule = format!("param_{i}_{j}");
+                rules.push(format!(
+                    "{rule}: WS? \"<param\" {} value? \"</param>\"",
+                    literal(&format!(" name=\"{key}\">"))
+                ));
+                if required_keys.is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(key))) {
+                    required.push(rule);
+                } else {
+                    optional.push(format!("{rule}?"));
+                }
+            }
+        } else {
+            // Schema-less tools can accept arbitrary named arguments.
+            optional.push("generic_param*".to_owned());
+        }
+        required.extend(optional);
+        rules.push(format!(
+            "{branch}: {name} {} WS? \"</function>\"",
+            required.join(" ")
+        ));
+        branches.push(branch);
+    }
+    if branches.is_empty() {
+        branches.push("generic_call".into());
+    }
+    let prefix = literal(PREFIX);
+    let attr = literal(" name=\"");
+    let initial = match prefix_mode {
+        2 => format!("{prefix} {attr} "),
+        1 => format!("{attr} "),
+        _ => String::new(),
+    };
+    let lark = format!(
+        r#"start: {initial}minicpm5_call (WS? {prefix} {attr} minicpm5_call)*
+minicpm5_call: {}
+{}
+generic_call: NAME "\">" generic_param* WS? "</function>"
+generic_param: WS? "<param" " name=\"" NAME "\">" value? "</param>"
+NAME: /[a-zA-Z0-9_.-]+/
+value: TEXT | CDATA
+TEXT: /[^<&]+/
+CDATA: /<!\[CDATA\[(?:[^\]]|\]>|\]+[^\]>])*\]*\]\]>/
+WS: /[ \t\r\n]+/
+"#,
+        branches.join(" | "),
+        rules.join("\n")
+    );
+    TopLevelGrammar {
+        grammars: vec![GrammarWithLexer::from_lark(lark)],
+        max_tokens: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct GreedyEnv {
+        trie: toktrie::TokTrie,
+    }
+    impl toktrie::TokenizerEnv for GreedyEnv {
+        fn tok_trie(&self) -> &toktrie::TokTrie {
+            &self.trie
+        }
+        fn tokenize_bytes(&self, bytes: &[u8]) -> Vec<toktrie::TokenId> {
+            self.trie.greedy_tokenize(bytes)
+        }
+        fn tokenize_is_canonical(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn grammar_accepts_native_special_tokens_and_parallel_calls() {
+        use mistralrs_mcp::{Function, ToolType};
+        use std::sync::Arc;
+        let tools = vec![crate::Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "lookup".into(),
+                description: None,
+                strict: None,
+                parameters: Some(
+                    serde_json::from_value(json!({
+                        "type": "object", "properties": {"channel": {"type": "integer"}},
+                        "required": ["channel"]
+                    }))
+                    .unwrap(),
+                ),
+            },
+        }];
+        let mut bytes = (0u8..=127).map(|b| vec![b]).collect::<Vec<_>>();
+        let eos = bytes.len() as u32;
+        for tag in ["<eos>", "<function", "</function>", "<param", "</param>"] {
+            let mut marked = vec![toktrie::TokTrie::SPECIAL_TOKEN_MARKER];
+            marked.extend_from_slice(tag.as_bytes());
+            bytes.push(marked);
+        }
+        let trie =
+            toktrie::TokTrie::from(&toktrie::TokRxInfo::new(bytes.len() as u32, eos), &bytes);
+        let env: toktrie::TokEnv = Arc::new(GreedyEnv { trie: trie.clone() });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let mut grammar = MiniCpm5Parser.required_tool_call_grammar(&tools);
+        super::super::specialize_minicpm5_grammar(&mut grammar, &trie);
+        let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar));
+        for _ in 0..2 {
+            for segment in [
+                "<function",
+                " name=\"lookup\">",
+                "<param",
+                " name=\"channel\">7",
+                "</param>",
+                "</function>",
+            ] {
+                let tokens = match trie.get_special_token(segment) {
+                    Some(id) => vec![id],
+                    None => trie.greedy_tokenize(segment.as_bytes()),
+                };
+                for token in tokens {
+                    assert!(
+                        matcher.compute_mask().unwrap().is_allowed(token),
+                        "rejected {segment}: {token}"
+                    );
+                    matcher.consume_token(token).unwrap();
+                }
+            }
+            assert!(matcher.compute_mask().unwrap().is_allowed(eos));
+        }
+        let mut continuation = MiniCpm5Parser.tool_call_grammar(&tools, PREFIX);
+        super::super::specialize_minicpm5_grammar(&mut continuation, &trie);
+        factory.create_parser(continuation).unwrap();
+    }
+
+    #[test]
+    fn calls_and_cdata() {
+        let message = r#"Before <function name="search"><param name="q"><![CDATA[a </function> <function name="fake"> & b]]></param></function>
+<function name="battery"></function> after"#;
+        let (calls, content) = extract(message).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0]["arguments"]["q"],
+            r#"a </function> <function name="fake"> & b"#
+        );
+        assert_eq!(calls[1]["arguments"], json!({}));
+        assert_eq!(content, "Before \n after");
+    }
+
+    #[test]
+    fn incomplete_and_duplicate_are_not_calls() {
+        assert!(extract(r#"<function name="battery"></function><function name="x">"#).is_none());
+        assert!(extract(
+            r#"<function name="x"><param name="a">1</param><param name="a">2</param></function>"#
+        )
+        .is_none());
+        assert!(extract(
+            r#"<function name="x"><param name="a"><![CDATA[unfinished</param></function>"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn no_call_and_empty_argument() {
+        assert!(extract("ordinary assistant answer").is_none());
+        assert_eq!(
+            extract(r#"<function name="x"><param name="a"></param></function>"#)
+                .unwrap()
+                .0[0]["arguments"]["a"],
+            ""
+        );
+    }
+
+    #[test]
+    fn continuation_prefix_and_required_format() {
+        assert!(MiniCpm5Parser.could_be_tool_call(OPEN));
+        assert!(more_calls_possible(r#"<function name="x"></function>"#));
+        assert!(!more_calls_possible(
+            r#"<function name="x"></function>Done"#
+        ));
+        assert!(MiniCpm5Parser.required_tool_call_grammar(&[]).grammars[0]
+            .lark_grammar
+            .as_ref()
+            .unwrap()
+            .starts_with("start: \"<function"));
+        assert!(MiniCpm5Parser.tool_call_grammar(&[], OPEN).grammars[0]
+            .lark_grammar
+            .as_ref()
+            .unwrap()
+            .starts_with("start: minicpm5_call"));
+    }
+}

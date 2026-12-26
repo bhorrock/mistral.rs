@@ -305,3 +305,7 @@ nccl = ["mistralrs-core/nccl"]
 ring = ["mistralrs-core/ring"]
 # Python code execution tool
 code-execution = ["mistralrs-core/code-execution"]
+
+[[example]]
+name = "minicpm5_agent"
+path = "examples/advanced/minicpm5_agent/main.rs"

@@ -1191,7 +1191,16 @@ fn build_mixtral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 fn build_llama(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    if let Some(value_dim) = metadata.optional_usize("attention.value_length")? {
+        if value_dim != fields.head_dim {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "Llama attention key length {} differs from value length {value_dim}",
+                fields.head_dim
+            )));
+        }
+    }
     let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
     config.remove("sliding_window");
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);

@@ -108,6 +108,7 @@ fn detects_tool_call_format_from_template() {
         ),
         ("<｜tool▁call▁begin｜>function", ToolCallFormat::DeepSeek),
         ("<tool_call>{{ tool }}</tool_call>", ToolCallFormat::Qwen),
+        (r#"<function name="x"><param name="y"></param></function><tool_response>"#, ToolCallFormat::MiniCpm5),
         (
             "<tool_call>name<arg_key>key</arg_key><arg_value>value</arg_value></tool_call>",
             ToolCallFormat::Flint,
@@ -703,4 +704,48 @@ fn generation_config_keeps_omitted_sampling_fields_unset() {
     assert_eq!(defaults.max_new_tokens, None);
     assert_eq!(defaults.max_length, None);
     assert_eq!(defaults.suppress_tokens, None);
+}
+
+#[test]
+fn minicpm5_template_replays_assistant_call_and_tool_result() {
+    // OpenBMB/MiniCPM5-1B official chat template (Apache-2.0).
+    let source = include_str!("../../tests/fixtures/minicpm5-chat-template.jinja");
+    assert_eq!(
+        template_tool_call_format(source),
+        Some(ToolCallFormat::MiniCpm5)
+    );
+    let template = ChatTemplateValue(Either::Left(source.to_string()));
+    let mut assistant = assistant_message_with_tool_calls();
+    assistant.insert("content".into(), Either::Left(String::new()));
+    let messages = vec![
+        user_text_message("Get the weather"),
+        assistant,
+        tool_result_message("get_weather", r#"{"temp":72}"#),
+    ];
+    let tools = vec![Tool {
+        tp: ToolType::Function,
+        function: Function {
+            name: "get_weather".into(),
+            description: None,
+            parameters: None,
+            strict: None,
+        },
+    }];
+    let rendered = apply_chat_template_to(
+        messages,
+        true,
+        Some(false),
+        None,
+        &template,
+        Some("<bos>".into()),
+        None,
+        None,
+        tools,
+    )
+    .unwrap();
+    let call = r#"<function name="get_weather"><param name="city">Boston</param></function>"#;
+    // One occurrence in assistant history, not a duplicated replay.
+    assert_eq!(rendered.matches(call).count(), 1, "{rendered}");
+    assert!(rendered.contains("<tool_response>\n{\"temp\":72}\n</tool_response>"));
+    assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
 }
