@@ -57,6 +57,17 @@ fn attribute(text: &str) -> Option<(&str, &str)> {
     Some((name, rest))
 }
 
+fn is_container(schema: &Value) -> bool {
+    matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("array" | "object")
+    )
+}
+
+fn is_json_container(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| value.is_array() || value.is_object())
+}
+
 fn function(text: &str) -> Option<(Value, &str)> {
     let (name, mut rest) = attribute(text.strip_prefix(OPEN)?)?;
     let mut args = Map::new();
@@ -71,7 +82,8 @@ fn function(text: &str) -> Option<(Value, &str)> {
             (value, next.strip_prefix(PARAM_CLOSE)?)
         } else {
             let (value, next) = value.split_once(PARAM_CLOSE)?;
-            if value.contains(['<', '&']) {
+            // JSON lists and objects may hold these characters inside their quoted strings.
+            if value.contains(['<', '&']) && !is_json_container(value) {
                 return None;
             }
             (value, next)
@@ -153,14 +165,15 @@ fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
             .and_then(|s| s.get("properties"))
             .and_then(Value::as_object)
         {
-            for (j, (key, schema)) in properties.iter().enumerate() {
+            for (j, (key, property)) in properties.iter().enumerate() {
                 let rule = format!("param_{i}_{j}");
-                let value = values.value_rule(
-                    &format!("xml_value_{i}_{j}"),
-                    schema,
-                    tool.function.strict == Some(true),
-                    "value?",
-                );
+                let value =
+                    values.value_rule(&format!("xml_value_{i}_{j}"), key, &tool.function, "value?");
+                let value = if value.starts_with('@') && is_container(property) {
+                    format!(r#"({value} | "<![CDATA[" {value} "]]>")"#)
+                } else {
+                    value
+                };
                 rules.push(format!(
                     "{rule}: WS? \"<param\" {} {value} \"</param>\"",
                     literal(&format!(" name=\"{key}\">"))
@@ -364,6 +377,47 @@ mod tests {
                 assert!(!accepts(&tool, &call_with(names)), "{strict} {names:?}");
             }
         }
+    }
+
+    #[test]
+    fn strict_grammar_guides_lists_and_objects() {
+        let coordinate = json!({"type": "number", "minimum": -1, "maximum": 1});
+        let properties = json!({
+            "sensors": {"type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"type": "string", "enum": ["light", "R&D <x>"]}},
+            "position": {"type": "object", "required": ["x", "y"], "additionalProperties": false,
+                "properties": {"x": coordinate, "y": coordinate}}
+        });
+        let strict = tool_with(properties.clone(), json!([]), true);
+        let call = |name: &str, value: &str| {
+            format!("<function name=\"drive\"><param name=\"{name}\">{value}</param></function>")
+        };
+        for (name, value) in [
+            ("sensors", r#"["light"]"#),
+            ("sensors", r#"["light", "R&D <x>"]"#),
+            ("sensors", r#"<![CDATA[["light"]]]>"#),
+            ("position", r#"{"x": 0.0, "y": -0.5}"#),
+            ("position", r#"{"x":0,"y":1}"#),
+        ] {
+            let text = call(name, value);
+            assert!(accepts(&strict, &text), "{value}");
+            let (calls, _) = extract(&text).unwrap();
+            let raw = calls[0]["arguments"][name].as_str().unwrap();
+            assert!(is_json_container(raw), "{raw}");
+        }
+        for (name, value) in [
+            ("sensors", "['light']"),
+            ("sensors", "light"),
+            ("sensors", "[]"),
+            ("sensors", r#"["sound"]"#),
+            ("position", "{'x': 0.0, 'y': 0.0}"),
+            ("position", r#"{"x": 0.0}"#),
+            ("position", r#"{"x": 5, "y": 0}"#),
+        ] {
+            assert!(!accepts(&strict, &call(name, value)), "{value}");
+        }
+        let relaxed = tool_with(properties, json!([]), false);
+        assert!(accepts(&relaxed, &call("sensors", "['light']")));
     }
 
     #[test]
