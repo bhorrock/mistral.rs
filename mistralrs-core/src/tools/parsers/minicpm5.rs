@@ -1,6 +1,6 @@
 //! MiniCPM5 XML function calls (no outer tool_call wrapper).
 //! Keep argument values as strings: ToolCallMatcher applies the tool schema.
-use crate::tools::xml_schema::XmlSchemaGrammars;
+use crate::tools::xml_schema::{without_value_limits, XmlSchemaGrammars};
 use candle_core::Result;
 use llguidance::api::TopLevelGrammar;
 use serde_json::{json, Map, Value};
@@ -155,6 +155,7 @@ fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
     for (i, tool) in tools.iter().enumerate() {
         let branch = format!("minicpm5_call_{i}");
         let name = literal(&format!("{}\">", tool.function.name));
+        let value_function = without_value_limits(&tool.function);
         let mut required = Vec::new();
         let mut optional = Vec::new();
         let schema = tool.function.parameters.as_ref();
@@ -167,8 +168,12 @@ fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
         {
             for (j, (key, property)) in properties.iter().enumerate() {
                 let rule = format!("param_{i}_{j}");
-                let value =
-                    values.value_rule(&format!("xml_value_{i}_{j}"), key, &tool.function, "value?");
+                let value = values.value_rule(
+                    &format!("xml_value_{i}_{j}"),
+                    key,
+                    &value_function,
+                    "value?",
+                );
                 let value = if value.starts_with('@') && is_container(property) {
                     format!(r#"({value} | "<![CDATA[" {value} "]]>")"#)
                 } else {
@@ -408,16 +413,57 @@ mod tests {
         for (name, value) in [
             ("sensors", "['light']"),
             ("sensors", "light"),
-            ("sensors", "[]"),
-            ("sensors", r#"["sound"]"#),
             ("position", "{'x': 0.0, 'y': 0.0}"),
             ("position", r#"{"x": 0.0}"#),
-            ("position", r#"{"x": 5, "y": 0}"#),
+            ("position", r#"{"x": 0, "y": "far"}"#),
         ] {
             assert!(!accepts(&strict, &call(name, value)), "{value}");
         }
         let relaxed = tool_with(properties, json!([]), false);
         assert!(accepts(&relaxed, &call("sensors", "['light']")));
+    }
+
+    #[test]
+    fn strict_mode_rejects_out_of_range_values_instead_of_changing_them() {
+        let tool = tool_with(
+            json!({
+                "distance": {"type": "number", "exclusiveMinimum": 0, "maximum": 5},
+                "level": {"type": "integer", "minimum": 1, "maximum": 5},
+                "direction": {"type": "string", "enum": ["forward", "back"]},
+                "position": {"type": "object", "required": ["x"],
+                    "properties": {"x": {"type": "number", "maximum": 1}}},
+                "sensors": {"type": "array", "minItems": 1,
+                    "items": {"type": "string", "enum": ["light"]}}
+            }),
+            json!([]),
+            true,
+        );
+        for (name, value, valid) in [
+            ("distance", "2.5", true),
+            ("distance", "50", false),
+            ("distance", "0", false),
+            ("level", "3", true),
+            ("level", "2.5", false),
+            ("direction", "back", true),
+            ("direction", "up", false),
+            ("position", r#"{"x": 0.5}"#, true),
+            ("position", r#"{"x": 5}"#, false),
+            ("sensors", r#"["light"]"#, true),
+            ("sensors", r#"["sound"]"#, false),
+            ("sensors", "[]", false),
+        ] {
+            let text = format!(
+                "<function name=\"drive\"><param name=\"{name}\">{value}</param></function>"
+            );
+            assert!(accepts(&tool, &text), "{name} {value}");
+            let (calls, _) = extract(&text).unwrap();
+            let raw = calls[0]["arguments"][name].as_str().unwrap();
+            let argument =
+                crate::tools::xml_schema::coerce_strict_xml_value(raw, name, &tool.function);
+            let arguments = json!({ name: argument }).to_string();
+            let result = tool.function.validate_strict_arguments(&arguments);
+            assert_eq!(result.is_ok(), valid, "{arguments} {result:?}");
+        }
     }
 
     #[test]
