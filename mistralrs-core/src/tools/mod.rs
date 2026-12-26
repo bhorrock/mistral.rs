@@ -201,6 +201,15 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((false, false));
         }
+        if self.preferred_tool_call_format == Some(ToolCallFormat::MiniCpm5) {
+            use parsers::ToolFormatParser;
+            let could = parsers::minicpm5::MiniCpm5Parser.could_be_tool_call(message_prefix);
+            let complete = parsers::minicpm5::extract(message_prefix).is_some();
+            return Ok((
+                could,
+                complete && !parsers::minicpm5::more_calls_possible(message_prefix),
+            ));
+        }
         let raw_prefix = message_prefix;
         let message_prefix = process_model_specific_message(message_prefix)?;
         let message_prefix = fix_broken_json(&message_prefix).map_err(candle_core::Error::msg)?;
@@ -221,7 +230,10 @@ impl ToolCallingMatcher {
         })
         .unwrap_or((contains_tool_call_prefix(&message_prefix), false));
         // Qwen emits parallel calls as consecutive blocks; keep buffering until the model closes the turn
-        if is_complete_tool && qwen_more_calls_possible(raw_prefix) {
+        if is_complete_tool
+            && (qwen_more_calls_possible(raw_prefix)
+                || parsers::minicpm5::more_calls_possible(raw_prefix))
+        {
             return Ok((true, false));
         }
         Ok((could_be_tool, is_complete_tool))
@@ -238,18 +250,31 @@ impl ToolCallingMatcher {
         if matches!(self.tool_choice, ToolChoice::None) {
             return Ok((Some(message.to_string()), Vec::new()));
         }
-        let (message, content) =
-            if let Some((message, content)) = parsers::extract_model_specific_message(message)? {
-                let content = content.trim_start().to_string();
-                let content = if content.is_empty() {
-                    None
-                } else {
-                    Some(content)
-                };
-                (message, content)
+        let extracted = if self.preferred_tool_call_format == Some(ToolCallFormat::MiniCpm5) {
+            parsers::minicpm5::extract(message)
+                .map(|(calls, text)| (Value::Array(calls).to_string(), text))
+        } else {
+            parsers::extract_model_specific_message(message)?
+        };
+        let (message, content) = if let Some((message, content)) = extracted {
+            let content = content.trim_start().to_string();
+            let content = if content.is_empty() {
+                None
             } else {
-                (process_model_specific_message(message)?, None)
+                Some(content)
             };
+            (message, content)
+        } else {
+            if self.preferred_tool_call_format == Some(ToolCallFormat::MiniCpm5) {
+                if self.tool_choice.requires_tool_call() {
+                    anyhow::bail!(
+                        "Tool choice was required but no valid MiniCPM5 tool call was generated."
+                    );
+                }
+                return Ok((Some(message.to_string()), Vec::new()));
+            }
+            (process_model_specific_message(message)?, None)
+        };
         let message = fix_broken_json(&message)?;
 
         let mut calls = if let Ok(deser) =
@@ -316,6 +341,48 @@ impl ToolCallingMatcher {
 
         Ok((content, calls))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn minicpm5_matcher_coerces_arguments_and_buffers_parallel_calls() {
+    use mistralrs_mcp::{Function, ToolType};
+    let tools = [crate::Tool {
+        tp: ToolType::Function,
+        function: Function {
+            name: "lookup".into(),
+            description: None,
+            strict: None,
+            parameters: Some(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object", "properties": {"channel": {"type": "integer"}},
+                    "required": ["channel"]
+                }))
+                .unwrap(),
+            ),
+        },
+    }];
+    let matcher = ToolCallingMatcher::new_with_format(
+        ToolChoice::Auto,
+        Some(&tools),
+        Some(ToolCallFormat::MiniCpm5),
+    )
+    .unwrap();
+    let call = r#"<function name="lookup"><param name="channel">7</param></function>"#;
+    assert_eq!(matcher.prefix_could_be_tool(call).unwrap(), (true, false));
+    let (content, calls) = matcher
+        .get_call_with_content(&format!("{call}{call}"))
+        .unwrap();
+    assert!(content.is_none());
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        serde_json::from_str::<Value>(&calls[0].function.arguments).unwrap()["channel"],
+        7
+    );
+    assert!(matcher
+        .get_call(&format!("{call}<function"))
+        .unwrap()
+        .is_empty());
 }
 
 const QWEN_TOOL_CALL_OPEN: &str = "<tool_call>";

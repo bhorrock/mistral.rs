@@ -1354,3 +1354,21 @@ fn scaled_text_models_read_both_layouts_alike() {
         assert_rope_layouts_agree(&loader, config);
     }
 }
+
+#[test]
+fn llama_preserves_explicit_head_dimension() {
+    let loader = NormalLoaderType::Llama;
+    let architecture = CanonicalGgufArchitecture::Llama;
+    let (mut metadata, tensors) = fixture(&loader, architecture);
+    insert_u32(&mut metadata, architecture, "embedding_length", 1536);
+    insert_u32(&mut metadata, architecture, "attention.head_count", 16);
+    insert_u32(&mut metadata, architecture, "attention.head_count_kv", 2);
+    insert_u32(&mut metadata, architecture, "attention.key_length", 128);
+    insert_u32(&mut metadata, architecture, "attention.value_length", 128);
+    insert_u32(&mut metadata, architecture, "rope.dimension_count", 128);
+    let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+    let mut config: models::llama::Config = serde_json::from_value(config).unwrap();
+    assert_eq!(config.attention_head_dim(), 128);
+    config.head_dim = None;
+    assert_eq!(config.attention_head_dim(), 96);
+}
