@@ -5,10 +5,12 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::cases::{Case, ExpectedCall};
-use crate::tools::{schema_error, schema_for, Execution};
+use crate::tools::{schema_error, schema_for, Execution, ASK_USER};
 
 pub const SEMANTIC_TARGET: f64 = 0.9;
 const NUMBER_TOLERANCE: f64 = 1e-6;
+// The only category where asking the user is the right move rather than an extra call.
+const ASKING_EXPECTED: &str = "invalid";
 const LENGTH_LIMIT: &str = "length";
 const ANY_OF: &str = "$any";
 const MARKUP: [&str; 4] = ["<function", "</function>", "<param", "</param>"];
@@ -28,6 +30,7 @@ pub struct Observed {
     pub emitted: Vec<Emitted>,
     pub executions: Vec<Execution>,
     pub texts: Vec<String>,
+    pub reasoning: Vec<String>,
     pub final_text: Option<String>,
     pub finished: bool,
     /// A reply hit the token limit, so it was probably repeating itself.
@@ -53,6 +56,9 @@ impl Observed {
             observed.completion_tokens += item.response.usage.completion_tokens;
             if let Some(choice) = item.response.choices.first() {
                 observed.texts.extend(choice.message.content.clone());
+                observed
+                    .reasoning
+                    .extend(choice.message.reasoning_content.clone());
                 observed.truncated |= choice.finish_reason == LENGTH_LIMIT;
             }
             for (call, result) in item.tool_calls.iter().zip(&item.tool_results) {
@@ -147,6 +153,7 @@ pub fn score(case: &Case, observed: &Observed) -> Score {
         .executions
         .iter()
         .filter(|execution| !execution.faulted)
+        .filter(|run| run.name != ASK_USER || case.category != ASKING_EXPECTED)
         .collect::<Vec<_>>();
     let expected = tool_counts(case.calls.iter().map(|call| call.name.as_str()));
     let ran = tool_counts(effective.iter().map(|execution| execution.name.as_str()));
@@ -262,7 +269,7 @@ pub fn summarize(rows: &[Scored]) -> Summary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cases::load;
+    use crate::cases::{load, Suite};
     use crate::tools::{execute, MockState, SharedState};
 
     fn example(value: &Value) -> Value {
@@ -328,7 +335,7 @@ mod tests {
 
     #[test]
     fn ideal_agent_passes_and_idle_agent_fails() {
-        let cases = load().unwrap();
+        let cases = load(Suite::Planned).unwrap();
         let ideal_rows = cases
             .iter()
             .map(|case| scored(case, perform(case, &ideal(case))))
@@ -345,8 +352,19 @@ mod tests {
     }
 
     #[test]
+    fn asking_is_free_only_for_unclear_or_impossible_requests() {
+        let ask = [(ASK_USER.to_owned(), json!({"question": "How far?"}))];
+        for case in load(Suite::HeldOut).unwrap() {
+            let mut calls = ask.to_vec();
+            calls.extend(ideal(&case));
+            let correct = score(&case, &perform(&case, &calls)).semantically_correct;
+            assert_eq!(correct, case.category == ASKING_EXPECTED, "{}", case.id);
+        }
+    }
+
+    #[test]
     fn valid_but_wrong_is_separate_from_invalid() {
-        let case = load()
+        let case = load(Suite::Planned)
             .unwrap()
             .into_iter()
             .find(|c| c.id == "single_tool-04")
@@ -367,7 +385,7 @@ mod tests {
 
     #[test]
     fn extra_calls_order_and_malformed_markup_are_caught() {
-        let cases = load().unwrap();
+        let cases = load(Suite::Planned).unwrap();
         let find = |id: &str| cases.iter().find(|c| c.id == id).unwrap();
         let ordered = find("sequential-01");
         let mut calls = ideal(ordered);

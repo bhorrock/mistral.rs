@@ -12,9 +12,9 @@ mod inference;
 mod score;
 mod tools;
 
-use cases::Case;
+use cases::{Case, Suite};
 use score::{Observed, Scored};
-use tools::{MockState, SharedState};
+use tools::{Aids, MockState, SharedState};
 
 const MAX_ITERATIONS: usize = 8;
 const SYSTEM_PROMPT: &str = "You control a small robot through the provided tools. \
@@ -22,6 +22,8 @@ Call a tool only when the request needs one. Never guess a missing value: if a r
 missing, ambiguous or not allowed by the tool, ask the user instead of calling it. \
 If a tool returns an error, follow the advice in the error. \
 When the work is done, answer in one short sentence that includes any values the tools returned.";
+
+const ASK_USER_PROMPT: &str = " To ask the user something, call ask_user.";
 
 /// A runs a build of milestone 1; B and C run milestone 2.
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -62,6 +64,8 @@ enum Command {
         /// Run one category only.
         #[arg(long)]
         category: Option<String>,
+        #[arg(long, value_enum, default_value = "planned")]
+        suite: Suite,
     },
 }
 
@@ -90,6 +94,15 @@ struct Args {
     /// Limit the GPU KV cache to this many tokens; unset uses the library default.
     #[arg(long)]
     kv_tokens: Option<usize>,
+    /// Let the model reason before each reply.
+    #[arg(long)]
+    thinking: bool,
+    /// Offer an ask_user tool for unclear or impossible requests.
+    #[arg(long)]
+    ask_user: bool,
+    /// Repeat failed calls that are safe to repeat; movement is never repeated.
+    #[arg(long)]
+    auto_retry: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -120,30 +133,35 @@ async fn run_case(agent: &Agent, state: &SharedState, case: &Case, limit: Durati
     }
 }
 
-async fn run_tools(
-    model: Model,
-    config: Config,
-    cases: Vec<Case>,
+struct ToolRun {
     limit: Duration,
     max_tokens_per_step: Option<usize>,
-) -> (Value, bool) {
+    thinking: bool,
+    aids: Aids,
+}
+
+async fn run_tools(model: Model, config: Config, cases: Vec<Case>, run: &ToolRun) -> (Value, bool) {
     let state = SharedState::default();
+    let mut system_prompt = SYSTEM_PROMPT.to_owned();
+    if run.aids.ask_user {
+        system_prompt.push_str(ASK_USER_PROMPT);
+    }
     let mut builder = AgentBuilder::new(model)
-        .with_enable_thinking(false)
+        .with_enable_thinking(run.thinking)
         .with_max_iterations(MAX_ITERATIONS)
         // Sequential execution keeps the log in the order the model asked for.
         .with_parallel_tool_execution(false)
-        .with_system_prompt(SYSTEM_PROMPT);
-    if let Some(max_tokens) = max_tokens_per_step {
+        .with_system_prompt(system_prompt);
+    if let Some(max_tokens) = run.max_tokens_per_step {
         builder = builder.with_max_tokens_per_step(max_tokens);
     }
-    for tool in tools::register(&state, config.strict()) {
+    for tool in tools::register(&state, config.strict(), run.aids) {
         builder = builder.register_tool(tool);
     }
     let agent = builder.build();
     let mut rows = Vec::new();
     for case in &cases {
-        let row = run_case(&agent, &state, case, limit).await;
+        let row = run_case(&agent, &state, case, run.limit).await;
         let verdict = if row.score.completed { "PASS" } else { "FAIL" };
         println!("{verdict} {} {:.1}s", case.id, row.observed.seconds);
         rows.push(row);
@@ -175,6 +193,16 @@ async fn main() -> Result<ExitCode> {
 
     let limit = Duration::from_secs(args.case_timeout_secs);
     let max_tokens = args.max_tokens_per_step;
+    let run = ToolRun {
+        limit,
+        max_tokens_per_step: max_tokens,
+        thinking: args.thinking,
+        aids: Aids {
+            ask_user: args.ask_user,
+            auto_retry: args.auto_retry,
+        },
+    };
+    let mut case_suite = Suite::Planned;
     let (stage, config, (results, passed)) = match args.command {
         Command::Inference { context } => {
             ("inference", None, inference::run(&model, &context).await?)
@@ -185,18 +213,23 @@ async fn main() -> Result<ExitCode> {
             (inference::dump_logits(&model).await?, true),
         ),
         Command::Smoke { config } => {
-            let cases = cases::load()?
+            let cases = cases::load(Suite::Planned)?
                 .into_iter()
                 .filter(|case| case.smoke)
                 .collect();
             (
                 "smoke",
                 Some(config),
-                run_tools(model, config, cases, limit, max_tokens).await,
+                run_tools(model, config, cases, &run).await,
             )
         }
-        Command::Tools { config, category } => {
-            let cases = cases::load()?
+        Command::Tools {
+            config,
+            category,
+            suite,
+        } => {
+            case_suite = suite;
+            let cases = cases::load(suite)?
                 .into_iter()
                 .filter(|case| category.as_ref().is_none_or(|name| *name == case.category))
                 .collect::<Vec<_>>();
@@ -204,7 +237,7 @@ async fn main() -> Result<ExitCode> {
             (
                 "tools",
                 Some(config),
-                run_tools(model, config, cases, limit, max_tokens).await,
+                run_tools(model, config, cases, &run).await,
             )
         }
     };
@@ -218,6 +251,9 @@ async fn main() -> Result<ExitCode> {
         "case_timeout_secs": args.case_timeout_secs,
         "max_tokens_per_step": max_tokens,
         "kv_tokens": args.kv_tokens,
+        "suite": case_suite,
+        "thinking": run.thinking,
+        "aids": run.aids,
         "load_seconds": load_seconds,
         "passed": passed,
         "results": results,

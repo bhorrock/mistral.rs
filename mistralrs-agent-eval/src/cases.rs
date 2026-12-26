@@ -1,9 +1,20 @@
 //! Evaluation cases, embedded so a run always records a matching case set.
 use anyhow::Result;
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-const CASES: &str = include_str!("../cases/tool_calling.json");
+const PLANNED: &str = include_str!("../cases/tool_calling.json");
+const HELD_OUT: &str = include_str!("../cases/held_out.json");
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Suite {
+    /// The 120 planned cases.
+    Planned,
+    /// Fresh wording for checking that a change was not fitted to the planned cases.
+    HeldOut,
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ExpectedCall {
@@ -36,8 +47,11 @@ pub struct Case {
     pub smoke: bool,
 }
 
-pub fn load() -> Result<Vec<Case>> {
-    Ok(serde_json::from_str(CASES)?)
+pub fn load(suite: Suite) -> Result<Vec<Case>> {
+    Ok(serde_json::from_str(match suite {
+        Suite::Planned => PLANNED,
+        Suite::HeldOut => HELD_OUT,
+    })?)
 }
 
 #[cfg(test)]
@@ -48,7 +62,7 @@ mod tests {
 
     #[test]
     fn suite_matches_the_planned_mix() {
-        let cases = load().unwrap();
+        let mut cases = load(Suite::Planned).unwrap();
         let mut counts = BTreeMap::new();
         for case in &cases {
             *counts.entry(case.category.as_str()).or_insert(0) += 1;
@@ -63,6 +77,7 @@ mod tests {
             ("error_recovery", 10),
         ]);
         assert_eq!(counts, planned);
+        cases.extend(load(Suite::HeldOut).unwrap());
         let ids = cases.iter().map(|c| &c.id).collect::<BTreeSet<_>>();
         assert_eq!(ids.len(), cases.len());
         let prompts = cases.iter().map(|c| &c.prompt).collect::<BTreeSet<_>>();
@@ -71,7 +86,8 @@ mod tests {
 
     #[test]
     fn expected_calls_satisfy_their_schemas() {
-        for case in load().unwrap() {
+        let planned = load(Suite::Planned).unwrap();
+        for case in planned.into_iter().chain(load(Suite::HeldOut).unwrap()) {
             for call in &case.calls {
                 let schema = schema_for(&call.name).expect("known tool");
                 let has_alternatives = call.arguments.to_string().contains("$any");
@@ -90,7 +106,7 @@ mod tests {
 
     #[test]
     fn smoke_cases_cover_every_tool() {
-        let covered = load()
+        let covered = load(Suite::Planned)
             .unwrap()
             .into_iter()
             .filter(|case| case.smoke)

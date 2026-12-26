@@ -7,6 +7,27 @@ use std::sync::{Arc, Mutex};
 
 use crate::cases::Fault;
 
+pub const ASK_USER: &str = "ask_user";
+const ASK_USER_DESCRIPTION: &str = "Ask the user one question. Use this when a request leaves out \
+a value a tool needs, or asks for something no tool allows.";
+const ASK_USER_RESULT: &str = "The question was sent. Do not call another tool. End your turn now \
+by repeating the question to the user.";
+// Reads, and writes that leave the same state when repeated. Movement is never retried here.
+const REPEATABLE: [&str; 4] = [
+    "get_battery_level",
+    "get_sensor_readings",
+    "set_led",
+    "remember",
+];
+const MAX_AUTO_RETRIES: usize = 2;
+
+/// Agent-side help offered on top of the robot tools.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct Aids {
+    pub ask_user: bool,
+    pub auto_retry: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Execution {
     pub name: String,
@@ -101,7 +122,19 @@ pub fn schema_error(schema: &Value, arguments: &Value) -> Option<String> {
         .map(|error| format!("{} at {}", error, error.instance_path))
 }
 
+fn ask_user_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"question": {"type": "string"}},
+        "required": ["question"],
+        "additionalProperties": false
+    })
+}
+
 pub fn schema_for(name: &str) -> Option<Value> {
+    if name == ASK_USER {
+        return Some(ask_user_schema());
+    }
     schemas()
         .into_iter()
         .find(|(tool, _, _)| *tool == name)
@@ -133,6 +166,7 @@ fn respond(name: &str, arguments: &Value) -> Result<Value> {
             }
             Value::Object(readings)
         }
+        ASK_USER => json!(ASK_USER_RESULT),
         "set_pose" => json!({"status": "done", "position": arguments["position"]}),
         other => bail!("unknown tool {other}"),
     })
@@ -168,9 +202,28 @@ pub fn execute(state: &SharedState, name: &str, raw_arguments: &str) -> Result<S
     Ok(respond(name, &arguments)?.to_string())
 }
 
-pub fn register(state: &SharedState, strict: Option<bool>) -> Vec<(Tool, ToolCallbackType)> {
+fn execute_with_retries(state: &SharedState, name: &str, raw_arguments: &str) -> Result<String> {
+    let mut result = execute(state, name, raw_arguments);
+    for _ in 0..MAX_AUTO_RETRIES {
+        if result.is_ok() || !REPEATABLE.contains(&name) {
+            break;
+        }
+        result = execute(state, name, raw_arguments);
+    }
+    result
+}
+
+pub fn register(
+    state: &SharedState,
+    strict: Option<bool>,
+    aids: Aids,
+) -> Vec<(Tool, ToolCallbackType)> {
+    let ask_user = aids
+        .ask_user
+        .then(|| (ASK_USER, ASK_USER_DESCRIPTION, ask_user_schema()));
     schemas()
         .into_iter()
+        .chain(ask_user)
         .map(|(name, description, schema)| {
             let tool = Tool {
                 tp: ToolType::Function,
@@ -182,9 +235,37 @@ pub fn register(state: &SharedState, strict: Option<bool>) -> Vec<(Tool, ToolCal
                 },
             };
             let state = Arc::clone(state);
+            let run = if aids.auto_retry {
+                execute_with_retries
+            } else {
+                execute
+            };
             let callback =
-                move |call: &CalledFunction, _: &_| execute(&state, &call.name, &call.arguments);
+                move |call: &CalledFunction, _: &_| run(&state, &call.name, &call.arguments);
             (tool, ToolCallbackType::Sync(Arc::new(callback)))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_retry_repeats_safe_calls_but_never_movement() {
+        for (name, arguments, runs, succeeds) in [
+            ("get_battery_level", "{}", 2, true),
+            ("move", r#"{"direction":"left","distance":1}"#, 1, false),
+        ] {
+            let state = SharedState::default();
+            state.lock().unwrap().fault = Some(Fault {
+                tool: name.to_owned(),
+                error: "busy".to_owned(),
+                times: 1,
+            });
+            let result = execute_with_retries(&state, name, arguments);
+            assert_eq!(result.is_ok(), succeeds, "{name}");
+            assert_eq!(state.lock().unwrap().executions.len(), runs, "{name}");
+        }
+    }
 }

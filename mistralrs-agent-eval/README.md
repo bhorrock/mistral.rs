@@ -12,10 +12,12 @@ cargo run --release -p mistralrs-agent-eval --features metal -- \
 | `inference` | Generation, multi-turn history and context growth |
 | `logits` | Token ids and logits for `scripts/compare_logits.py REPORT REFERENCE_MODEL_DIR` |
 | `smoke` | One complete agent cycle per tool |
-| `tools --config a\|b\|c` | The 120-case suite |
+| `tools --config a\|b\|c` | The 120-case suite, or 40 unseen cases with `--suite held-out` |
 
 Configuration A must be built from the milestone 1 commit with this package as of ae21463; B and C differ only in strict mode. The process exits non-zero when a gate fails. `semantically_correct` requires exactly the expected successful calls. `completed` also requires a finished answer containing the returned values. Calls that hit a simulated fault count as retries, not as extra calls.
 
 On a GPU, set `--kv-tokens` so the KV cache does not reserve most of the memory. `--max-tokens-per-step` stops a reply that repeats itself; such cases are reported as `truncated` and never count as completed.
+
+`--thinking` lets the model reason first. `--ask-user` adds a tool for asking the user, which is free only in the `invalid` category and counts as an extra call elsewhere. `--auto-retry` repeats failed reads, LED changes and stored values, but never movement; a pass then shows what the agent recovered from, not the model. Tune on the planned cases and use the held-out ones only to confirm.
 
 The scorer validates arguments itself, so an invalid call that the library lets through is counted. In configurations A and B, the library turns unrecognised booleans into `false` before the callback runs, so those appear as wrong values and not as invalid calls.
