@@ -13,6 +13,8 @@ pub(super) const OPEN: &str = "<function name=\"";
 const CLOSE: &str = "</function>";
 const PARAM: &str = "<param name=\"";
 const PARAM_CLOSE: &str = "</param>";
+/// Width of the llguidance rule parameter that records which arguments were written.
+const MAX_ANY_ORDER_ARGS: usize = 64;
 
 pub struct MiniCpm5Parser;
 
@@ -120,6 +122,20 @@ fn literal(value: &str) -> String {
     serde_json::to_string(value).expect("JSON string")
 }
 
+/// Accept each argument at most once in any order, closing only once every required one is present.
+fn args_rule(name: &str, required: &[String], optional: &[String]) -> String {
+    let mut rule = format!("{name}::_: \"\"");
+    if !required.is_empty() {
+        rule.push_str(&format!(" %if is_ones([0:{}])", required.len()));
+    }
+    for (bit, param) in required.iter().chain(optional).enumerate() {
+        rule.push_str(&format!(
+            "\n  | {param} {name}::set_bit({bit}) %if bit_clear({bit})"
+        ));
+    }
+    rule
+}
+
 fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
     let mut values = XmlSchemaGrammars::default();
     let mut rules = Vec::new();
@@ -152,18 +168,25 @@ fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
                 if required_keys.is_some_and(|keys| keys.iter().any(|k| k.as_str() == Some(key))) {
                     required.push(rule);
                 } else {
-                    optional.push(format!("{rule}?"));
+                    optional.push(rule);
                 }
             }
-        } else {
-            // Schema-less tools can accept arbitrary named arguments.
-            optional.push("generic_param*".to_owned());
         }
-        required.extend(optional);
-        rules.push(format!(
-            "{branch}: {name} {} WS? \"</function>\"",
+        let count = required.len() + optional.len();
+        let args = if schema.is_none_or(|s| !s.get("properties").is_some_and(Value::is_object)) {
+            // Schema-less tools can accept arbitrary named arguments.
+            "generic_param*".to_owned()
+        } else if count == 0 {
+            String::new()
+        } else if count <= MAX_ANY_ORDER_ARGS {
+            let args = format!("args_{i}");
+            rules.push(args_rule(&args, &required, &optional));
+            format!("{args}::0x0")
+        } else {
+            required.extend(optional.iter().map(|rule| format!("{rule}?")));
             required.join(" ")
-        ));
+        };
+        rules.push(format!("{branch}: {name} {args} WS? \"</function>\""));
         branches.push(branch);
     }
     if branches.is_empty() {
@@ -272,6 +295,103 @@ mod tests {
         let mut continuation = MiniCpm5Parser.tool_call_grammar(&tools, PREFIX);
         super::super::specialize_tool_call_grammar(&mut continuation, &trie);
         factory.create_parser(continuation).unwrap();
+    }
+
+    fn accepts(tool: &crate::Tool, call: &str) -> bool {
+        let mut bytes = (0u8..=127).map(|b| vec![b]).collect::<Vec<_>>();
+        let eos = u32::try_from(bytes.len()).unwrap();
+        bytes.push(Vec::new());
+        let trie = toktrie::TokTrie::from(&toktrie::TokRxInfo::new(eos + 1, eos), &bytes);
+        let env: toktrie::TokEnv = std::sync::Arc::new(GreedyEnv { trie: trie.clone() });
+        let factory = llguidance::ParserFactory::new_simple(&env).unwrap();
+        let grammar = MiniCpm5Parser.required_tool_call_grammar(std::slice::from_ref(tool));
+        let mut matcher = llguidance::Matcher::new(factory.create_parser(grammar));
+        for token in trie.greedy_tokenize(call.as_bytes()) {
+            if !matcher.compute_mask().unwrap().is_allowed(token) {
+                return false;
+            }
+            matcher.consume_token(token).unwrap();
+        }
+        matcher.is_accepting().unwrap()
+    }
+
+    fn tool_with(properties: Value, required: Value, strict: bool) -> crate::Tool {
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "drive",
+                "strict": strict,
+                "parameters": {"type": "object", "properties": properties, "required": required}
+            }
+        }))
+        .unwrap()
+    }
+
+    fn call_with(names: &[&str]) -> String {
+        let params = names
+            .iter()
+            .map(|name| format!("<param name=\"{name}\">1</param>"))
+            .collect::<String>();
+        format!("<function name=\"drive\">{params}</function>")
+    }
+
+    #[test]
+    fn grammar_accepts_arguments_in_any_order() {
+        let integer = json!({"type": "integer"});
+        for strict in [false, true] {
+            let tool = tool_with(
+                json!({"speed": integer, "a": integer, "b": integer, "mode": integer}),
+                json!(["a", "b"]),
+                strict,
+            );
+            for names in [
+                &["a", "b"][..],
+                &["b", "a"],
+                &["speed", "a", "b"],
+                &["mode", "b", "speed", "a"],
+                &["a", "b", "mode", "speed"],
+            ] {
+                assert!(accepts(&tool, &call_with(names)), "{strict} {names:?}");
+            }
+            for names in [
+                &[][..],
+                &["a"],
+                &["mode", "speed", "b"],
+                &["a", "b", "a"],
+                &["a", "b", "mode", "mode"],
+                &["a", "b", "other"],
+            ] {
+                assert!(!accepts(&tool, &call_with(names)), "{strict} {names:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn grammar_handles_optional_only_empty_and_very_wide_tools() {
+        let integer = json!({"type": "integer"});
+        let optional = tool_with(json!({"x": integer, "y": integer}), json!([]), true);
+        for names in [&[][..], &["y"], &["y", "x"]] {
+            assert!(accepts(&optional, &call_with(names)), "{names:?}");
+        }
+        let empty = tool_with(json!({}), json!([]), true);
+        assert!(accepts(&empty, &call_with(&[])));
+        assert!(!accepts(&empty, &call_with(&["x"])));
+
+        for count in [MAX_ANY_ORDER_ARGS, MAX_ANY_ORDER_ARGS + 1] {
+            let names = (0..count).map(|i| format!("p{i}")).collect::<Vec<_>>();
+            let properties = names
+                .iter()
+                .map(|name| (name.clone(), integer.clone()))
+                .collect::<Map<_, _>>();
+            let wide = tool_with(properties.into(), json!(names), false);
+            let mut names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            assert!(accepts(&wide, &call_with(&names)), "{count}");
+            names.reverse();
+            assert_eq!(
+                accepts(&wide, &call_with(&names)),
+                count <= MAX_ANY_ORDER_ARGS
+            );
+        }
     }
 
     #[test]
