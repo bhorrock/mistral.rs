@@ -8,6 +8,29 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 const DEFINITION_KEYS: [&str; 2] = ["$defs", "definitions"];
+// Keywords about which values are allowed, or whose meaning flips or shifts once those are gone.
+const VALUE_KEYS: [&str; 20] = [
+    "enum",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+];
 
 #[derive(Default)]
 pub(crate) struct XmlSchemaGrammars {
@@ -110,6 +133,71 @@ impl XmlSchemaGrammars {
     pub(crate) fn append_to(self, mut grammar: TopLevelGrammar) -> TopLevelGrammar {
         grammar.grammars.extend(self.subgrammars);
         grammar
+    }
+}
+
+/// Keep argument types and structure but not value limits, so decoding never swaps a value for an allowed one.
+pub(crate) fn without_value_limits(function: &Function) -> Function {
+    let mut function = function.clone();
+    for key in SHARED_SCHEMA_KEYS {
+        let entry = function.parameters.as_mut().and_then(|p| p.get_mut(key));
+        if let Some(Value::Object(schemas)) = entry {
+            schemas.values_mut().for_each(remove_value_limits);
+        }
+    }
+    function
+}
+
+fn remove_value_limits(schema: &mut Value) {
+    let Value::Object(schema) = schema else {
+        return;
+    };
+    if let (None, Some(Value::Array(values))) = (schema.get("type"), schema.get("enum")) {
+        let types = values.iter().map(|v| json!(json_type(v))).collect();
+        schema.insert("type".into(), Value::Array(types));
+    }
+    schema.retain(|key, _| !VALUE_KEYS.contains(&key.as_str()));
+    for (key, value) in schema.iter_mut() {
+        match (key.as_str(), value) {
+            ("type", ty) => allow_fractions(ty),
+            (
+                "properties" | "patternProperties" | "$defs" | "definitions",
+                Value::Object(schemas),
+            ) => schemas.values_mut().for_each(remove_value_limits),
+            ("anyOf" | "oneOf" | "allOf" | "prefixItems" | "items", Value::Array(schemas)) => {
+                schemas.iter_mut().for_each(remove_value_limits);
+            }
+            ("items" | "additionalProperties", schema) => remove_value_limits(schema),
+            _ => {}
+        }
+    }
+}
+
+// An integer rule would cut 2.5 down to 2, so let the validator see the fraction.
+fn allow_fractions(ty: &mut Value) {
+    match ty {
+        Value::String(name) if name == "integer" => *ty = json!("number"),
+        Value::Array(types) => {
+            types.iter_mut().for_each(allow_fractions);
+            let mut seen = Vec::new();
+            types.retain(|ty| {
+                let new = !seen.contains(ty);
+                seen.push(ty.clone());
+                new
+            });
+        }
+        _ => {}
+    }
+}
+
+fn json_type(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
     }
 }
 
@@ -269,6 +357,39 @@ mod tests {
         assert_eq!(values.value_rule("v", "good", &function, "raw"), "@v");
         assert_eq!(values.value_rule("v", "bad", &function, "raw"), "raw");
         assert_eq!(values.value_rule("v", "external", &function, "raw"), "raw");
+    }
+
+    #[test]
+    fn value_limits_are_removed_but_structure_is_kept() {
+        let function = strict_function(json!({
+            "level": {"type":"integer","minimum":1,"maximum":5},
+            "mode": {"enum":["on","off",null]},
+            "kind": {"const":"lamp"},
+            "steps": {"type":"array","minItems":1,"items":{"anyOf":[
+                {"type":"object","required":["enum"],"additionalProperties":false,
+                    "properties":{"enum":{"type":["integer","number"],"maximum":3}}},
+                {"type":"string","pattern":"^a"}
+            ]}}
+        }));
+        let relaxed = without_value_limits(&function);
+        let parameters = relaxed.parameters.unwrap();
+        assert_eq!(
+            parameters["properties"],
+            json!({
+                "level": {"type":"number"},
+                "mode": {"type":["string","null"]},
+                "kind": {"const":"lamp"},
+                "steps": {"type":"array","items":{"anyOf":[
+                    {"type":"object","required":["enum"],"additionalProperties":false,
+                        "properties":{"enum":{"type":["number"]}}},
+                    {"type":"string"}
+                ]}}
+            })
+        );
+        assert_eq!(
+            parameters["required"],
+            function.parameters.unwrap()["required"]
+        );
     }
 
     fn coerce(raw: &str, schema: Value) -> Value {
