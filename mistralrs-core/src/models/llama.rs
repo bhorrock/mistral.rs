@@ -8,7 +8,8 @@ use mistralrs_quant::{
     ColumnParallelLayer, QuantMethod, QuantizedConfig, ReplicatedLayer, RowParallelLayer,
     ShardedVarBuilder,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 use std::{collections::HashMap, sync::Arc};
 
 use crate::{
@@ -32,6 +33,7 @@ use crate::{
 serde_default_fn!(bool, word_emb_default, false);
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(remote = "Self")]
 pub struct Config {
     pub hidden_act: Activation,
     pub hidden_size: usize,
@@ -49,6 +51,36 @@ pub struct Config {
     pub quantization_config: Option<QuantizedConfig>,
     #[serde(default = "word_emb_default")]
     pub tie_word_embeddings: bool,
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut config = Value::deserialize(deserializer)?;
+        flatten_rope_parameters(&mut config);
+        Self::deserialize(config).map_err(D::Error::custom)
+    }
+}
+
+impl Serialize for Config {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
+}
+
+/// Transformers 5 saves `rope_theta` and `rope_scaling` together as `rope_parameters`.
+fn flatten_rope_parameters(config: &mut Value) {
+    let Some(rope) = config.get("rope_parameters").filter(|rope| !rope.is_null()) else {
+        return;
+    };
+    let rope = rope.clone();
+    // Same precedence as Transformers: nested theta, but top-level scaling.
+    if let Some(theta) = rope.get("rope_theta") {
+        config["rope_theta"] = theta.clone();
+    }
+    let scaled = rope.get("rope_type").is_some_and(|kind| kind != "default");
+    if scaled && config.get("rope_scaling").is_none_or(Value::is_null) {
+        config["rope_scaling"] = rope;
+    }
 }
 
 impl Config {
@@ -678,5 +710,71 @@ impl AnyMoeBaseModelMixin for Llama {
     }
     fn amoe_supported(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::Llama3RopeType;
+    use serde_json::json;
+
+    fn config(rope: Value) -> serde_json::Result<Config> {
+        let mut config = json!({
+            "hidden_act": "silu", "hidden_size": 24, "intermediate_size": 40, "vocab_size": 64,
+            "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-6, "max_position_embeddings": 128
+        });
+        config
+            .as_object_mut()
+            .unwrap()
+            .extend(rope.as_object().unwrap().clone());
+        serde_json::from_str(&config.to_string())
+    }
+
+    #[test]
+    fn config_accepts_flat_and_nested_rope_parameters() {
+        let nested =
+            config(json!({"rope_parameters": {"rope_theta": 500.0, "rope_type": "default"}}));
+        let nested = nested.unwrap();
+        assert_eq!(nested.rope_theta, 500.0);
+        assert!(nested.rope_scaling.is_none());
+
+        let scaling = json!({
+            "rope_type": "llama3", "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+            "original_max_position_embeddings": 32
+        });
+        let mut parameters = scaling.clone();
+        parameters["rope_theta"] = json!(500.0);
+        let flat = config(json!({"rope_theta": 500.0, "rope_scaling": scaling})).unwrap();
+        let nested = config(json!({"rope_parameters": parameters})).unwrap();
+        assert!(matches!(
+            nested.rope_scaling.as_ref().unwrap().rope_type,
+            Llama3RopeType::Llama3
+        ));
+        let flat = serde_json::to_value(flat).unwrap();
+        assert_eq!(serde_json::to_value(&nested).unwrap(), flat);
+        let restored: Config = serde_json::from_value(flat.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), flat);
+    }
+
+    #[test]
+    fn config_resolves_mixed_rope_layouts_like_transformers() {
+        let config = config(json!({
+            "rope_theta": 7.0,
+            "rope_scaling": {"rope_type": "linear", "factor": 2.0},
+            "rope_parameters": {"rope_theta": 9.0, "rope_type": "linear", "factor": 4.0}
+        }))
+        .unwrap();
+        assert_eq!(config.rope_theta, 9.0);
+        assert_eq!(config.rope_scaling.unwrap().factor, 2.0);
+    }
+
+    #[test]
+    fn config_rejects_missing_theta_and_unsupported_nested_scaling() {
+        assert!(config(json!({})).is_err());
+        assert!(config(json!({"rope_parameters": {"rope_type": "default"}})).is_err());
+        let yarn = json!({"rope_theta": 500.0, "rope_type": "yarn", "factor": 2.0});
+        assert!(config(json!({ "rope_parameters": yarn })).is_err());
     }
 }
