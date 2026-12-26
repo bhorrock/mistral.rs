@@ -138,8 +138,8 @@ impl CausalSelfAttention {
         comm: &Arc<mistralrs_quant::Comm>,
     ) -> Result<Self> {
         let size_in = cfg.hidden_size;
-        let size_q = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_attention_heads;
-        let size_kv = (cfg.hidden_size / cfg.num_attention_heads) * cfg.num_key_value_heads;
+        let size_q = cfg.attention_head_dim() * cfg.num_attention_heads;
+        let size_kv = cfg.attention_head_dim() * cfg.num_key_value_heads;
         let q_proj = ColumnParallelLayer::new(
             size_in,
             size_q,
@@ -150,7 +150,7 @@ impl CausalSelfAttention {
         )?;
         let kv_shard = mistralrs_quant::compute_kv_shard(
             cfg.num_key_value_heads,
-            cfg.hidden_size / cfg.num_attention_heads,
+            cfg.attention_head_dim(),
             comm,
         )?;
         let k_proj = ColumnParallelLayer::new_with_shard(
@@ -186,7 +186,7 @@ impl CausalSelfAttention {
             o_proj,
             num_attention_heads: cfg.num_attention_heads / comm.world_size(),
             num_key_value_heads: (cfg.num_key_value_heads / comm.world_size()).max(1),
-            head_dim: cfg.hidden_size / cfg.num_attention_heads,
+            head_dim: cfg.attention_head_dim(),
             max_seq_len: cfg.max_position_embeddings,
             paged_attn,
             sdpa_params: SdpaParams {
@@ -196,7 +196,7 @@ impl CausalSelfAttention {
                     comm,
                 )?,
                 softcap: None,
-                softmax_scale: 1.0 / ((cfg.hidden_size / cfg.num_attention_heads) as f32).sqrt(),
+                softmax_scale: 1.0 / (cfg.attention_head_dim() as f32).sqrt(),
                 sliding_window: None,
                 sinks: None,
             },
@@ -434,7 +434,7 @@ impl Llama {
             cfg.rms_norm_eps,
             mapper.set_nm_device(vb.pp("model.norm"), false),
         )?;
-        let head_dim = cfg.hidden_size / cfg.num_attention_heads;
+        let head_dim = cfg.attention_head_dim();
 
         let blocks = NiceProgressBar::<_, 'b'>(
             0..cfg.num_hidden_layers,
@@ -492,8 +492,8 @@ impl Llama {
                 num_kv_heads: (cfg.num_key_value_heads / mapper.get_comm_for(0)?.world_size())
                     .max(1),
                 sliding_window: None,
-                k_head_dim: cfg.hidden_size / cfg.num_attention_heads,
-                v_head_dim: cfg.hidden_size / cfg.num_attention_heads,
+                k_head_dim: cfg.attention_head_dim(),
+                v_head_dim: cfg.attention_head_dim(),
                 kv_cache_layout: crate::paged_attention::KvCacheLayout::Standard,
             },
             mapper,
@@ -737,6 +737,7 @@ mod tests {
             vocab_size: 8,
             num_hidden_layers: 1,
             num_attention_heads: 1,
+            head_dim: None,
             num_key_value_heads: 1,
             rms_norm_eps: 1e-5,
             rope_theta: 10_000.0,

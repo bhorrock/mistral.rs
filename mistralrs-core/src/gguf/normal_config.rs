@@ -1127,7 +1127,16 @@ fn build_mixtral(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
 
 fn build_llama(metadata: &MetadataView<'_>) -> SynthesisResult<JsonValue> {
     let fields = StandardFields::read(metadata, Some(DEFAULT_ROPE_THETA))?;
+    if let Some(value_dim) = metadata.optional_usize("attention.value_length")? {
+        if value_dim != fields.head_dim {
+            return Err(NormalConfigSynthesisError::new(format!(
+                "Llama attention key length {} differs from value length {value_dim}",
+                fields.head_dim
+            )));
+        }
+    }
     let mut config = fields.rms_json();
+    config.insert("head_dim".into(), json!(fields.head_dim));
     config.remove("sliding_window");
     config.insert("hidden_act".into(), json!("silu"));
     config.insert("rope_scaling".into(), llama_rope_scaling(metadata)?);
@@ -2862,6 +2871,24 @@ mod tests {
             assert!(builder_for(&loader).is_some(), "{loader}");
             assert!(builders.contains(&loader.to_string()), "{loader}");
         }
+    }
+
+    #[test]
+    fn llama_preserves_explicit_head_dimension() {
+        let loader = NormalLoaderType::Llama;
+        let architecture = CanonicalGgufArchitecture::Llama;
+        let (mut metadata, tensors) = fixture(&loader, architecture);
+        insert_u32(&mut metadata, architecture, "embedding_length", 1536);
+        insert_u32(&mut metadata, architecture, "attention.head_count", 16);
+        insert_u32(&mut metadata, architecture, "attention.head_count_kv", 2);
+        insert_u32(&mut metadata, architecture, "attention.key_length", 128);
+        insert_u32(&mut metadata, architecture, "attention.value_length", 128);
+        insert_u32(&mut metadata, architecture, "rope.dimension_count", 128);
+        let config = synthesize_normal_config_value(&loader, &metadata, &tensors).unwrap();
+        let mut config: models::llama::Config = serde_json::from_value(config).unwrap();
+        assert_eq!(config.attention_head_dim(), 128);
+        config.head_dim = None;
+        assert_eq!(config.attention_head_dim(), 96);
     }
 
     #[test]

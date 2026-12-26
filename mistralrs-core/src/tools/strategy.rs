@@ -71,7 +71,11 @@ impl ToolCallStrategy for TextToolCallStrategy {
         text: Option<&str>,
         tools: &[Tool],
     ) -> Option<TopLevelGrammar> {
-        parsers::build_tool_call_grammar(text?, tools)
+        let text = text?;
+        if self.preferred_format == Some(ToolCallFormat::MiniCpm5) {
+            return parsers::minicpm5_continuation_grammar(text, tools);
+        }
+        parsers::build_tool_call_grammar(text, tools)
     }
 
     fn required_grammar(&self, tools: &[Tool], _boundary: ToolCallBoundary) -> TopLevelGrammar {

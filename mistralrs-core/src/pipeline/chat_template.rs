@@ -490,6 +490,11 @@ fn template_tool_call_format(template: &str) -> Option<ToolCallFormat> {
         Some(ToolCallFormat::Gemma4)
     } else if is_liquid_tool_template(template) {
         Some(ToolCallFormat::Liquid)
+    } else if template.contains("<function name=\"")
+        && template.contains("<param name=\"")
+        && template.contains("<tool_response>")
+    {
+        Some(ToolCallFormat::MiniCpm5)
     } else if template.contains("<|python_tag|>") {
         Some(ToolCallFormat::Llama)
     } else if template.contains("[TOOL_CALLS]") {
@@ -1012,6 +1017,10 @@ mod tests {
             ("<｜tool▁call▁begin｜>function", ToolCallFormat::DeepSeek),
             ("<tool_call>{{ tool }}</tool_call>", ToolCallFormat::Qwen),
             (
+                r#"<function name="x"><param name="y"></param></function><tool_response>"#,
+                ToolCallFormat::MiniCpm5,
+            ),
+            (
                 "<|start|>assistant<|channel|>commentary<|message|>",
                 ToolCallFormat::Harmony,
             ),
@@ -1278,6 +1287,50 @@ mod tests {
             ("name".to_string(), Either::Left(name.to_string())),
             ("content".to_string(), Either::Left(content.to_string())),
         ])
+    }
+
+    #[test]
+    fn minicpm5_template_replays_assistant_call_and_tool_result() {
+        // OpenBMB/MiniCPM5-1B official chat template (Apache-2.0).
+        let source = include_str!("../../tests/fixtures/minicpm5-chat-template.jinja");
+        assert_eq!(
+            template_tool_call_format(source),
+            Some(ToolCallFormat::MiniCpm5)
+        );
+        let template = ChatTemplateValue(Either::Left(source.to_string()));
+        let mut assistant = assistant_message_with_tool_calls();
+        assistant.insert("content".into(), Either::Left(String::new()));
+        let messages = vec![
+            user_text_message("Get the weather"),
+            assistant,
+            tool_result_message("get_weather", r#"{"temp":72}"#),
+        ];
+        let tools = vec![Tool {
+            tp: ToolType::Function,
+            function: Function {
+                name: "get_weather".into(),
+                description: None,
+                parameters: None,
+                strict: None,
+            },
+        }];
+        let rendered = apply_chat_template_to(
+            messages,
+            true,
+            Some(false),
+            None,
+            &template,
+            Some("<bos>".into()),
+            None,
+            None,
+            tools,
+        )
+        .unwrap();
+        let call = r#"<function name="get_weather"><param name="city">Boston</param></function>"#;
+        // One occurrence in assistant history, not a duplicated replay.
+        assert_eq!(rendered.matches(call).count(), 1, "{rendered}");
+        assert!(rendered.contains("<tool_response>\n{\"temp\":72}\n</tool_response>"));
+        assert!(rendered.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
     }
 
     #[test]

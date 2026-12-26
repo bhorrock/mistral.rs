@@ -11,6 +11,7 @@ pub(crate) mod harmony;
 mod hunyuan;
 mod liquid;
 mod llama;
+pub(super) mod minicpm5;
 mod mistral_nemo;
 mod qwen;
 
@@ -39,6 +40,8 @@ pub enum ToolCallFormat {
     Atem,
     /// `<tool_call>{"name":"...","arguments":{...}}</tool_call>`
     Qwen,
+    /// MiniCPM5 XML functions with named attributes.
+    MiniCpm5,
     /// `<|python_tag|>{"name":"...","parameters":{...}}`
     Llama,
     /// `<|tool_call_start|>[name(arg="value")]<|tool_call_end|>`
@@ -102,6 +105,7 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(gemma4::Gemma4Parser),
             Box::new(liquid::LiquidParser),
             Box::new(llama::LlamaParser),
+            Box::new(minicpm5::MiniCpm5Parser),
             Box::new(qwen::QwenParser),
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
@@ -126,10 +130,21 @@ pub fn build_tool_call_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGra
             if parser.format() == ToolCallFormat::DeepSeek && !text.contains("```json\n") {
                 return None;
             }
+            if parser.format() == ToolCallFormat::MiniCpm5
+                && !text.ends_with(minicpm5::OPEN)
+                && !text.ends_with(minicpm5::PREFIX)
+            {
+                return None;
+            }
             return Some(parser.tool_call_grammar(tools, text));
         }
     }
     None
+}
+
+pub(crate) fn minicpm5_continuation_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGrammar> {
+    (text.ends_with(minicpm5::PREFIX) || text.ends_with(minicpm5::OPEN))
+        .then(|| minicpm5::MiniCpm5Parser.tool_call_grammar(tools, text))
 }
 
 pub fn build_required_tool_call_grammar(
@@ -151,10 +166,30 @@ pub fn build_required_tool_call_grammar(
     qwen::QwenParser.required_tool_call_grammar(tools)
 }
 
+/// MiniCPM5 marks even the partial opening tags as special tokens.
+pub(crate) fn specialize_minicpm5_grammar(grammar: &mut TopLevelGrammar, trie: &toktrie::TokTrie) {
+    let Some(lark) = grammar
+        .grammars
+        .first_mut()
+        .and_then(|g| g.lark_grammar.as_mut())
+    else {
+        return;
+    };
+    if !lark.contains("minicpm5_call") {
+        return;
+    }
+    for tag in ["<function", "</function>", "<param", "</param>"] {
+        if let Some(id) = trie.get_special_token(tag) {
+            *lark = lark.replace(&format!(r#""{tag}""#), &format!("<[{id}]>"));
+        }
+    }
+}
+
 pub fn specialize_required_tool_call_grammar(
     grammar: &mut TopLevelGrammar,
     tok_trie: &toktrie::TokTrie,
 ) {
+    specialize_minicpm5_grammar(grammar, tok_trie);
     let Some(lark) = grammar
         .grammars
         .first_mut()
@@ -193,6 +228,9 @@ pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, S
 
 fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
     match format {
+        ToolCallFormat::MiniCpm5 => {
+            minicpm5::extract(message).map_or_else(|| message.to_string(), |(_, content)| content)
+        }
         ToolCallFormat::Qwen => strip_delimited_segments(message, "<tool_call>", "</tool_call>"),
         ToolCallFormat::Gemma4 => strip_delimited_segments(message, "<|tool_call>", "<tool_call|>"),
         ToolCallFormat::DeepSeek => {
