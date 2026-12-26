@@ -94,9 +94,8 @@ where
 /// Fixup potentially broken JSON
 /// 1) allow/handle arguments as maps in quotations
 fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    // Only apply the fix if the first pattern matches - otherwise we might corrupt valid JSON
-    // where arguments is a properly escaped string containing `}`
-    if raw.contains(r#""arguments":"{"#) {
+    // Valid JSON can hold the same pattern, such as an argument that is itself named "arguments".
+    if raw.contains(r#""arguments":"{"#) && serde_json::from_str::<Value>(raw).is_err() {
         // 1) Delete the opening quote that shouldn't be there
         let tmp = raw.replacen(r#""arguments":"{"#, r#""arguments":{"#, 1);
         // 2) Delete the closing quote that matches it
@@ -748,6 +747,24 @@ mod tests {
         assert_eq!(minicpm5_calls(&tools, unknown).1, []);
         let (_, calls) = minicpm5_calls(&tools, &format!("{unknown}{MINICPM5_CITY_CALL}"));
         assert_eq!(calls, [("weather".into(), json!({"city": "Paris"}))]);
+    }
+
+    #[test]
+    fn minicpm5_accepts_an_argument_named_arguments() {
+        let mut tools = minicpm5_tools(true);
+        tools[0].function.parameters = Some(
+            serde_json::from_value(
+                json!({"type": "object", "properties": {"arguments": {"type": "string"}}}),
+            )
+            .unwrap(),
+        );
+        let call =
+            r#"<function name="weather"><param name="arguments">{"a": 1}</param></function>"#;
+        let (_, calls) = minicpm5_calls(&tools, call);
+        assert_eq!(
+            calls,
+            [("weather".into(), json!({"arguments": "{\"a\": 1}"}))]
+        );
     }
 
     #[test]
