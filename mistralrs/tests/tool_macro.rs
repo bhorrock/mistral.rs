@@ -1,6 +1,7 @@
 use mistralrs::tool;
 
 #[tool(description = "Drive the robot")]
+#[allow(dead_code)]
 fn drive(
     zone: String,
     distance: f64,
