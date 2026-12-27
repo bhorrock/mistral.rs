@@ -1,4 +1,7 @@
-use super::{argmax_f32, partial_sort_top_k, ModelGenerationDefaults, SamplingParams};
+use super::{
+    argmax_f32, partial_sort_top_k, ModelGenerationDefaults, RepetitionDetectionParams,
+    SamplingParams,
+};
 use std::collections::HashMap;
 
 #[test]
@@ -772,4 +775,51 @@ fn cuda_top1_row_uses_zero_logprob_and_validates_shape() {
     assert_eq!(sampled.logprob, 0.0);
     assert!(sampler.sample_cuda_top1_row(&[4.5]).is_err());
     assert!(sampler.sample_cuda_top1_row(&[f32::NAN, f32::NAN]).is_err());
+}
+
+const LOOP: RepetitionDetectionParams = RepetitionDetectionParams {
+    max_pattern_size: 4,
+    min_pattern_size: 2,
+    min_count: 3,
+};
+
+#[test]
+fn repetition_matches_only_consecutive_copies() {
+    // Two and a half copies are not enough, the token that completes the third is.
+    assert!(!LOOP.matches(&[9, 1, 2, 3, 1, 2, 3, 1], 2));
+    assert!(LOOP.matches(&[9, 1, 2, 3, 1, 2, 3, 1, 2], 3));
+    assert!(LOOP.matches(&[1, 2, 3, 1, 2, 3, 1, 2], 3));
+    assert!(!LOOP.matches(&[1, 2, 3, 1, 2, 4, 1, 2], 3));
+    assert!(!LOOP.matches(&[1, 2, 7, 1, 2, 8, 1], 2));
+    assert!(!LOOP.matches(&[], 1));
+}
+
+#[test]
+fn repetition_respects_the_pattern_sizes() {
+    // One repeated token counts once the run is min_pattern_size * min_count long.
+    assert!(!LOOP.matches(&[5; 4], 5));
+    assert!(LOOP.matches(&[5; 5], 5));
+    let five_token_loop: Vec<u32> = (0..60).map(|i| i % 5).collect();
+    assert!(!LOOP.matches(&five_token_loop, 0));
+}
+
+#[test]
+fn repetition_params_are_validated() {
+    assert!(RepetitionDetectionParams::default().validate().is_ok());
+    for invalid in [
+        RepetitionDetectionParams {
+            min_pattern_size: 0,
+            ..LOOP
+        },
+        RepetitionDetectionParams {
+            min_pattern_size: 5,
+            ..LOOP
+        },
+        RepetitionDetectionParams {
+            min_count: 1,
+            ..LOOP
+        },
+    ] {
+        assert!(invalid.validate().is_err(), "{invalid:?}");
+    }
 }

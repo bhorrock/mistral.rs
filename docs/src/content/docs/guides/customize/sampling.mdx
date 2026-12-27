@@ -77,9 +77,22 @@ Generation stops at whichever comes first:
 
 - the model's end-of-sequence (EOS) token,
 - one of your stop strings (`stop` over HTTP, `stop_seqs` in Python, `set_sampler_stop_toks` in Rust, which also takes token IDs),
-- the `max_tokens` limit.
+- the `max_tokens` limit,
+- a repeating reply, if you turn on repetition detection (Rust SDK only).
 
 Set `ignore_eos: true` to keep going after the model emits EOS. Stop strings and `max_tokens` still apply, so set one of them to end the response. This helps with base (non-instruct) models that stop too early, and when measuring decode speed.
+
+### Repetition detection
+
+Small or heavily quantized models can get stuck writing the same sentence until the context is full. Penalties change which tokens are likely; repetition detection leaves sampling alone and stops the reply once its last tokens are one pattern repeated several times in a row. The finish reason is `repetition`.
+
+```rust
+let request = RequestBuilder::new()
+    .add_message(TextMessageRole::User, "Write a haiku.")
+    .set_sampler_repetition_detection(RepetitionDetectionParams::default());
+```
+
+By default it stops after 8 copies in a row of a pattern of 5 to 128 tokens. Only exact copies count, so a loop that changes a number each time isn't caught. Raise `min_count` if replies can legitimately repeat, such as long rows of zeros. For agents, use `AgentBuilder::with_repetition_detection`; the agent then stops with `AgentStopReason::Repetition`.
 
 ## Setting parameters
 

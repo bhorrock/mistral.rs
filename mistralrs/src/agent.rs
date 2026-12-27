@@ -55,10 +55,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use mistralrs_core::REPETITION_FINISH_REASON;
+
 use crate::{
     CalledFunction, ChatCompletionChunkResponse, ChatCompletionResponse, ChunkChoice, Delta, Model,
-    ReasoningEffort, RequestBuilder, Response, TextMessageRole, Tool, ToolCallResponse,
-    ToolCallback, ToolChoice,
+    ReasoningEffort, RepetitionDetectionParams, RequestBuilder, Response, TextMessageRole, Tool,
+    ToolCallResponse, ToolCallback, ToolChoice,
 };
 
 /// Async tool callback type for native async tool support
@@ -86,6 +88,8 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// Whether to execute multiple tool calls in parallel (default: true)
     pub parallel_tool_execution: bool,
+    /// Stop a reply that keeps repeating the same tokens (default: off)
+    pub repetition_detection: Option<RepetitionDetectionParams>,
 }
 
 impl Default for AgentConfig {
@@ -95,7 +99,21 @@ impl Default for AgentConfig {
             tool_choice: ToolChoice::Auto,
             system_prompt: None,
             parallel_tool_execution: true,
+            repetition_detection: None,
         }
+    }
+}
+
+impl AgentConfig {
+    fn initial_messages(&self) -> RequestBuilder {
+        let mut messages = RequestBuilder::new();
+        if let Some(params) = self.repetition_detection {
+            messages = messages.set_sampler_repetition_detection(params);
+        }
+        if let Some(ref system) = self.system_prompt {
+            messages = messages.add_message(TextMessageRole::System, system);
+        }
+        messages
     }
 }
 
@@ -143,8 +161,22 @@ pub enum AgentStopReason {
     MaxIterations,
     /// No tool calls and no text response
     NoAction,
+    /// The reply was cut off because it kept repeating itself
+    Repetition,
     /// Error during execution
     Error(String),
+}
+
+impl AgentStopReason {
+    fn for_final_reply(text: Option<&str>, finish_reason: &str) -> Self {
+        if finish_reason == REPETITION_FINISH_REASON {
+            Self::Repetition
+        } else if text.is_some() {
+            Self::TextResponse
+        } else {
+            Self::NoAction
+        }
+    }
 }
 
 /// Events yielded during agent streaming
@@ -192,11 +224,26 @@ pub struct AgentStream<'a> {
     agent: &'a Agent,
     state: AgentStreamState,
     model_stream: Option<crate::model::Stream<'a>>,
+    pending_event: Option<AgentEvent>,
 }
 
 impl<'a> AgentStream<'a> {
+    // The last chunk can carry text along with its finish reason, so that text goes out before `event`.
+    fn after_final_text(&mut self, text: Option<String>, event: AgentEvent) -> Option<AgentEvent> {
+        match text {
+            Some(text) => {
+                self.pending_event = Some(event);
+                Some(AgentEvent::TextDelta(text))
+            }
+            None => Some(event),
+        }
+    }
+
     /// Get the next event from the agent stream
     pub async fn next(&mut self) -> Option<AgentEvent> {
+        if let Some(event) = self.pending_event.take() {
+            return Some(event);
+        }
         loop {
             match &mut self.state {
                 AgentStreamState::Done => return None,
@@ -229,7 +276,9 @@ impl<'a> AgentStream<'a> {
                                         // Accumulate content
                                         if let Some(text) = content {
                                             accumulated_content.push_str(text);
-                                            return Some(AgentEvent::TextDelta(text.clone()));
+                                            if finish_reason.is_none() {
+                                                return Some(AgentEvent::TextDelta(text.clone()));
+                                            }
                                         }
 
                                         // Accumulate tool calls
@@ -238,7 +287,7 @@ impl<'a> AgentStream<'a> {
                                         }
 
                                         // Check if done
-                                        if finish_reason.is_some() {
+                                        if let Some(finish_reason) = finish_reason {
                                             self.model_stream = None;
 
                                             if accumulated_tool_calls.is_empty() {
@@ -250,11 +299,10 @@ impl<'a> AgentStream<'a> {
                                                         Some(accumulated_content.clone())
                                                     };
 
-                                                let stop_reason = if final_response.is_some() {
-                                                    AgentStopReason::TextResponse
-                                                } else {
-                                                    AgentStopReason::NoAction
-                                                };
+                                                let stop_reason = AgentStopReason::for_final_reply(
+                                                    final_response.as_deref(),
+                                                    finish_reason,
+                                                );
 
                                                 let response = AgentResponse {
                                                     steps: steps.clone(),
@@ -264,7 +312,10 @@ impl<'a> AgentStream<'a> {
                                                 };
 
                                                 self.state = AgentStreamState::Done;
-                                                return Some(AgentEvent::Complete(response));
+                                                return self.after_final_text(
+                                                    content.clone(),
+                                                    AgentEvent::Complete(response),
+                                                );
                                             } else {
                                                 // Transition to executing tools
                                                 let tool_calls = accumulated_tool_calls.clone();
@@ -309,7 +360,8 @@ impl<'a> AgentStream<'a> {
                                                     steps: steps.clone(),
                                                 };
 
-                                                return Some(event);
+                                                return self
+                                                    .after_final_text(content.clone(), event);
                                             }
                                         }
                                     }
@@ -327,11 +379,13 @@ impl<'a> AgentStream<'a> {
                                             .choices
                                             .first()
                                             .and_then(|c| c.message.content.clone());
-                                        let stop_reason = if final_response.is_some() {
-                                            AgentStopReason::TextResponse
-                                        } else {
-                                            AgentStopReason::NoAction
-                                        };
+                                        let stop_reason = AgentStopReason::for_final_reply(
+                                            final_response.as_deref(),
+                                            response
+                                                .choices
+                                                .first()
+                                                .map_or("", |c| c.finish_reason.as_str()),
+                                        );
 
                                         let agent_response = AgentResponse {
                                             steps: steps.clone(),
@@ -513,15 +567,12 @@ impl Agent {
     }
 
     fn initial_messages(&self) -> RequestBuilder {
-        let mut messages = RequestBuilder::new();
+        let mut messages = self.config.initial_messages();
         if let Some(enable_thinking) = self.enable_thinking {
             messages = messages.enable_thinking(enable_thinking);
         }
         if let Some(reasoning_effort) = self.reasoning_effort {
             messages = messages.with_reasoning_effort(reasoning_effort);
-        }
-        if let Some(ref system) = self.config.system_prompt {
-            messages = messages.add_message(TextMessageRole::System, system);
         }
         messages
     }
@@ -566,11 +617,8 @@ impl Agent {
                     tool_results: vec![],
                 });
 
-                let stop_reason = if final_text.is_some() {
-                    AgentStopReason::TextResponse
-                } else {
-                    AgentStopReason::NoAction
-                };
+                let stop_reason =
+                    AgentStopReason::for_final_reply(final_text.as_deref(), &choice.finish_reason);
 
                 return Ok(AgentResponse {
                     steps,
@@ -652,6 +700,7 @@ impl Agent {
                 steps: Vec::new(),
             },
             model_stream: Some(stream),
+            pending_event: None,
         })
     }
 
@@ -745,6 +794,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Stop a reply that keeps repeating the same tokens, with [`AgentStopReason::Repetition`].
+    pub fn with_repetition_detection(mut self, params: RepetitionDetectionParams) -> Self {
+        self.config.repetition_detection = Some(params);
+        self
+    }
+
     /// Set the tool choice strategy
     pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
         self.config.tool_choice = choice;
@@ -814,6 +869,7 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RequestLike;
 
     #[test]
     fn test_agent_config_default() {
@@ -821,6 +877,30 @@ mod tests {
         assert_eq!(config.max_iterations, 10);
         assert!(config.system_prompt.is_none());
         assert!(config.parallel_tool_execution);
+        assert!(config.repetition_detection.is_none());
+    }
+
+    #[test]
+    fn test_repetition_detection_reaches_the_request() {
+        for repetition_detection in [None, Some(RepetitionDetectionParams::default())] {
+            let config = AgentConfig {
+                repetition_detection,
+                ..Default::default()
+            };
+            let params = config.initial_messages().take_sampling_params();
+            assert_eq!(params.repetition_detection, repetition_detection);
+        }
+    }
+
+    #[test]
+    fn test_repeated_reply_is_not_a_text_response() {
+        let stop = |text, finish| AgentStopReason::for_final_reply(text, finish);
+        assert_eq!(
+            stop(Some("a a a"), REPETITION_FINISH_REASON),
+            AgentStopReason::Repetition
+        );
+        assert_eq!(stop(Some("a"), "stop"), AgentStopReason::TextResponse);
+        assert_eq!(stop(None, "stop"), AgentStopReason::NoAction);
     }
 
     #[test]

@@ -35,6 +35,7 @@ Run with: `cargo run --release --example agent -p mistralrs`
 use anyhow::Result;
 use mistralrs::{
     tool, AgentBuilder, AgentStopReason, IsqBits, ModelBuilder, PagedAttentionMetaBuilder,
+    RepetitionDetectionParams,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -132,6 +133,7 @@ async fn main() -> Result<()> {
              Use them when needed to answer user questions accurately.",
         )
         .with_max_iterations(5)
+        .with_repetition_detection(RepetitionDetectionParams::default())
         .with_parallel_tool_execution(true) // Enable parallel tool execution (default)
         .register_tool(get_weather_tool_with_callback())
         .register_tool(web_search_tool_with_callback())
@@ -179,6 +181,9 @@ async fn main() -> Result<()> {
         }
         AgentStopReason::MaxIterations => {
             println!("\nAgent reached maximum iterations without producing a final response.");
+        }
+        AgentStopReason::Repetition => {
+            println!("\nAgent stopped because the reply kept repeating itself.");
         }
         AgentStopReason::NoAction => {
             println!("\nAgent produced no response.");

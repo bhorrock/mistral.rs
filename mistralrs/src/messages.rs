@@ -1109,6 +1109,12 @@ impl RequestBuilder {
         self
     }
 
+    /// Stop when the output ends in a repeating token pattern. The finish reason is `repetition`.
+    pub fn set_sampler_repetition_detection(mut self, params: RepetitionDetectionParams) -> Self {
+        self.sampling_params.repetition_detection = Some(params);
+        self
+    }
+
     /// Set the maximum reasoning tokens before generation switches to the answer.
     pub fn set_sampler_reasoning_max_tokens(mut self, reasoning_max_tokens: usize) -> Self {
         self.sampling_params.reasoning_max_tokens = Some(reasoning_max_tokens);

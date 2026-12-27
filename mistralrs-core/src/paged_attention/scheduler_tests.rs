@@ -180,6 +180,7 @@ fn test_sequence_with_media_sender_and_group(
         ignore_eos: false,
         eos_tokens: vec![],
         sampling_seed: None,
+        repetition_detection: None,
     });
     seq.set_state(SequenceState::RunningCompletion);
     Arc::new(Mutex::new(seq))

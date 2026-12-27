@@ -4,7 +4,7 @@ use crate::{
     pipeline::{text_models_inputs_processor::PagedAttentionMeta, LayerCaches},
     reasoning_parsers::{budget::ReasoningBudget, ReasoningMode, TagReasoningContext},
     response::{ChatCompletionChunkResponse, Choice, ChunkChoice, Response, SYSTEM_FINGERPRINT},
-    sampler::{Logprobs, Sampler},
+    sampler::{Logprobs, RepetitionDetectionParams, Sampler},
     special_text::{self, SpecialTextGuard},
     speculative::{SpeculativeProposalDistribution, SpeculativeTokens},
     AdapterGenerationId, AdapterLease, AudioInput, ChatCompletionResponse, CompletionTokensDetails,
@@ -33,6 +33,9 @@ use tokio::sync::{
     mpsc::{error::SendError, Sender},
     Mutex, MutexGuard,
 };
+
+/// Finish reason of a reply stopped by `SamplingParams::repetition_detection`.
+pub const REPETITION_FINISH_REASON: &str = "repetition";
 
 pub type SeqPreallocatedCache = Vec<Option<(Tensor, Tensor)>>;
 
@@ -77,6 +80,7 @@ pub enum StopReason {
     GeneratedImage,
     GeneratedSpeech,
     ToolCalls,
+    Repetition,
 }
 
 impl Display for StopReason {
@@ -89,6 +93,7 @@ impl Display for StopReason {
             StopReason::GeneratedImage => write!(f, "generated_image"),
             StopReason::GeneratedSpeech => write!(f, "generated_speech"),
             StopReason::ToolCalls => write!(f, "tool_calls"),
+            StopReason::Repetition => write!(f, "{REPETITION_FINISH_REASON}"),
         }
     }
 }
@@ -103,6 +108,7 @@ impl StopReason {
             StopReason::GeneratedImage => "generated_image",
             StopReason::GeneratedSpeech => "generated_speech",
             StopReason::ToolCalls => "tool_calls",
+            StopReason::Repetition => REPETITION_FINISH_REASON,
         }
     }
 }
@@ -816,6 +822,7 @@ pub struct Sequence {
     stop_tokens: Vec<u32>,
     stop_strings: Vec<String>,
     ignore_eos: bool,
+    repetition_detection: Option<RepetitionDetectionParams>,
     return_logprobs: bool,
     stream_logprobs: bool,
     responder: Sender<Response>,
@@ -903,6 +910,7 @@ pub(crate) struct SequenceInit {
     pub ignore_eos: bool,
     pub eos_tokens: Vec<u32>,
     pub sampling_seed: Option<u64>,
+    pub repetition_detection: Option<RepetitionDetectionParams>,
 }
 
 impl Sequence {
@@ -939,6 +947,7 @@ impl Sequence {
             ignore_eos,
             eos_tokens,
             sampling_seed,
+            repetition_detection,
         } = init;
         let prompt_len = tokens.len();
         let stream_logprobs = return_logprobs
@@ -964,6 +973,7 @@ impl Sequence {
             stop_tokens,
             stop_strings,
             ignore_eos,
+            repetition_detection,
             max_len,
             return_logprobs,
             stream_logprobs,
@@ -1721,7 +1731,9 @@ impl Sequence {
             .is_some_and(|state| state.required_tool_call_unsatisfied());
         let stop_string_may_finish = matches!(
             is_done,
-            None | Some(StopReason::Length(_)) | Some(StopReason::ModelLength(_))
+            None | Some(
+                StopReason::Length(_) | StopReason::ModelLength(_) | StopReason::Repetition
+            )
         );
         let committed_start = self.stream.completion_bytes.len();
 
@@ -1840,6 +1852,11 @@ impl Sequence {
             Some(StopReason::Length(self.max_len.unwrap()))
         } else if self.tokens.len() + 1 >= max_model_len {
             Some(StopReason::ModelLength(max_model_len))
+        } else if self
+            .repetition_detection
+            .is_some_and(|params| params.matches(&self.tokens[self.prompt_len..], tok))
+        {
+            Some(StopReason::Repetition)
         } else {
             None
         }
