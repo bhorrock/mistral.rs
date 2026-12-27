@@ -18,6 +18,8 @@ Configuration A must be built from the milestone 1 commit with this package as o
 
 To test a model on another machine, replace `--model-dir` and `--file` with `--server http://HOST:8000/v1` for any OpenAI-compatible API. The cases, tools, checks before execution and scoring are the same, but decoding is up to the server, so this does not test this library's grammars. By default the server is not told that tools are strict, because some servers then replace an out-of-range value with an allowed one; `--server-strict` passes the flag on. The report names the served model. `smoke` and `tools` work this way; an API key is read from the variable named by `--api-key-env`.
 
+`--delegate-server URL` adds a stronger model that can take over a request. `--delegate-policy unsure|eager` lets the model under test choose, through a `delegate` tool; `--escalate` hands over when a call was rejected or failed or a reply was cut off. The stronger model gets the user's words, any note and the calls already made, then finishes the job alone. Scores describe the pair, and `handoff` in each case holds the reason and the first model's attempt.
+
 On a GPU, set `--kv-tokens` so the KV cache does not reserve most of the memory. `--max-tokens-per-step` stops a reply that repeats itself; such cases are reported as `truncated` and never count as completed.
 
 `--thinking` lets the model reason first. `--ask-user` adds a tool for asking the user, which is free only in the `invalid` category and counts as an extra call elsewhere. `--auto-retry` repeats failed reads, LED changes and stored values, but never movement; a pass then shows what the agent recovered from, not the model. Tune on the planned cases and use the held-out ones only to confirm.

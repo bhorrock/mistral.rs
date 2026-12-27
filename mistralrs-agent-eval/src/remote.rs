@@ -100,7 +100,7 @@ pub struct RemoteAgent {
 }
 
 impl RemoteAgent {
-    fn run_tool(&self, call: &CalledFunction) -> Result<String, String> {
+    async fn run_tool(&self, call: &CalledFunction) -> Result<String, String> {
         let Some((tool, callback)) = self
             .tools
             .iter()
@@ -115,7 +115,9 @@ impl RemoteAgent {
             ToolCallbackType::Sync(run) => {
                 run(call, &Default::default()).map_err(|error| error.to_string())
             }
-            ToolCallbackType::Async(_) => unreachable!("mock tools are synchronous"),
+            ToolCallbackType::Async(run) => {
+                run(call.clone()).await.map_err(|error| error.to_string())
+            }
         }
     }
 
@@ -178,7 +180,7 @@ impl RemoteAgent {
                     name: field("name").to_owned(),
                     arguments: field("arguments").to_owned(),
                 };
-                let result = self.run_tool(&function);
+                let result = self.run_tool(&function).await;
                 results.push(json!({
                     "role": "tool",
                     "tool_call_id": call["id"],
@@ -232,57 +234,75 @@ fn tool_definition(tool: &Tool, strict: bool) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tools::{register, Aids, SharedState};
+pub mod stub {
+    //! A server that answers with prepared replies, in order.
     use axum::extract::State;
     use axum::routing::{get, post};
+    use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
 
-    type Requests = Arc<Mutex<Vec<Value>>>;
+    pub type Requests = Arc<Mutex<Vec<Value>>>;
 
-    fn tool_call(id: &str, name: &str, arguments: &str) -> Value {
-        json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}})
+    pub fn text(text: &str) -> Value {
+        reply(json!({"content": text}), "stop")
     }
 
-    async fn reply(State(requests): State<Requests>, body: String) -> String {
-        let mut requests = requests.lock().unwrap();
-        requests.push(serde_json::from_str(&body).unwrap());
-        let (message, finish) = match requests.len() {
-            1 => {
-                let calls = [
-                    tool_call("a", "move", r#"{"direction":"left","distance":50}"#),
-                    tool_call("b", "get_battery_level", "{}"),
-                    tool_call("c", "set_led", "{oops"),
-                ];
-                (
-                    json!({"content": null, "reasoning": "two jobs", "tool_calls": calls}),
-                    "tool_calls",
-                )
-            }
-            _ => (json!({"content": "It is at 73%."}), "stop"),
-        };
+    pub fn calls(calls: &[(&str, &str)]) -> Value {
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(id, (name, arguments))| {
+                json!({"id": format!("call-{id}"), "type": "function",
+                    "function": {"name": name, "arguments": arguments}})
+            })
+            .collect::<Vec<_>>();
+        let message = json!({"content": null, "reasoning": "thinking", "tool_calls": calls});
+        reply(message, "tool_calls")
+    }
+
+    fn reply(message: Value, finish_reason: &str) -> Value {
         json!({
-            "choices": [{"message": message, "finish_reason": finish}],
+            "choices": [{"message": message, "finish_reason": finish_reason}],
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         })
-        .to_string()
     }
 
-    #[tokio::test]
-    async fn remote_loop_validates_runs_and_replays_calls() {
+    pub async fn serve(replies: Vec<Value>) -> (String, Requests) {
         let requests = Requests::default();
+        let chat = |State((replies, requests)): State<(Arc<Vec<Value>>, Requests)>,
+                    body: String| async move {
+            let mut requests = requests.lock().unwrap();
+            requests.push(serde_json::from_str(&body).unwrap());
+            replies[requests.len() - 1].to_string()
+        };
+        let models = || async { json!({"data": [{"id": "stub"}]}).to_string() };
         let app = axum::Router::new()
-            .route(
-                "/v1/models",
-                get(|| async { json!({"data": [{"id": "stub"}]}).to_string() }),
-            )
-            .route("/v1/chat/completions", post(reply))
-            .with_state(Arc::clone(&requests));
+            .route("/v1/models", get(models))
+            .route("/v1/chat/completions", post(chat))
+            .with_state((Arc::new(replies), Arc::clone(&requests)));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, requests)
+    }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{register, Aids, SharedState};
+
+    #[tokio::test]
+    async fn remote_loop_validates_runs_and_replays_calls() {
+        let (url, requests) = stub::serve(vec![
+            stub::calls(&[
+                ("move", r#"{"direction":"left","distance":50}"#),
+                ("get_battery_level", "{}"),
+                ("set_led", "{oops"),
+            ]),
+            stub::text("It is at 73%."),
+        ])
+        .await;
         assert!(Server::connect(&url, Some("other".into()), None)
             .await
             .is_err());
@@ -301,7 +321,7 @@ mod tests {
 
         assert!(observed.finished);
         assert_eq!(observed.final_text.as_deref(), Some("It is at 73%."));
-        assert_eq!(observed.reasoning, ["two jobs"]);
+        assert_eq!(observed.reasoning, ["thinking"]);
         assert_eq!((observed.iterations, observed.completion_tokens), (2, 10));
         let failed = observed.emitted.iter().map(|call| call.result.is_err());
         assert_eq!(failed.collect::<Vec<_>>(), [true, false, true]);
@@ -325,6 +345,6 @@ mod tests {
             .as_str()
             .unwrap()
             .starts_with("Error: "));
-        assert_eq!(messages[4]["tool_call_id"], "b");
+        assert_eq!(messages[4]["tool_call_id"], "call-1");
     }
 }

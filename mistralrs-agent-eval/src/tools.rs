@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cases::Fault;
 
+pub const DELEGATE: &str = "delegate";
 pub const ASK_USER: &str = "ask_user";
 const ASK_USER_DESCRIPTION: &str = "Ask the user one question. Use this when a request leaves out \
 a value a tool needs, or asks for something no tool allows.";
@@ -34,12 +35,15 @@ pub struct Execution {
     pub arguments: Value,
     pub schema_error: Option<String>,
     pub faulted: bool,
+    /// Run by the stronger model after a handover.
+    pub by_expert: bool,
 }
 
 #[derive(Default)]
 pub struct MockState {
     pub executions: Vec<Execution>,
     pub fault: Option<Fault>,
+    pub expert_active: bool,
 }
 
 pub type SharedState = Arc<Mutex<MockState>>;
@@ -122,6 +126,15 @@ pub fn schema_error(schema: &Value, arguments: &Value) -> Option<String> {
         .map(|error| format!("{} at {}", error, error.instance_path))
 }
 
+pub fn delegate_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"task": {"type": "string"}},
+        "required": ["task"],
+        "additionalProperties": false
+    })
+}
+
 fn ask_user_schema() -> Value {
     json!({
         "type": "object",
@@ -134,6 +147,9 @@ fn ask_user_schema() -> Value {
 pub fn schema_for(name: &str) -> Option<Value> {
     if name == ASK_USER {
         return Some(ask_user_schema());
+    }
+    if name == DELEGATE {
+        return Some(delegate_schema());
     }
     schemas()
         .into_iter()
@@ -188,11 +204,13 @@ pub fn execute(state: &SharedState, name: &str, raw_arguments: &str) -> Result<S
             }
             _ => None,
         };
+        let by_expert = state.expert_active;
         state.executions.push(Execution {
             name: name.to_owned(),
             arguments: arguments.clone(),
             schema_error,
             faulted: fault.is_some(),
+            by_expert,
         });
         fault
     };
