@@ -86,6 +86,8 @@ pub struct AgentConfig {
     pub system_prompt: Option<String>,
     /// Whether to execute multiple tool calls in parallel (default: true)
     pub parallel_tool_execution: bool,
+    /// Maximum tokens the model may generate per iteration (default: no agent limit)
+    pub max_tokens_per_step: Option<usize>,
 }
 
 impl Default for AgentConfig {
@@ -95,7 +97,21 @@ impl Default for AgentConfig {
             tool_choice: ToolChoice::Auto,
             system_prompt: None,
             parallel_tool_execution: true,
+            max_tokens_per_step: None,
         }
+    }
+}
+
+impl AgentConfig {
+    fn initial_messages(&self) -> RequestBuilder {
+        let mut messages = RequestBuilder::new();
+        if let Some(max_tokens) = self.max_tokens_per_step {
+            messages = messages.set_sampler_max_len(max_tokens);
+        }
+        if let Some(ref system) = self.system_prompt {
+            messages = messages.add_message(TextMessageRole::System, system);
+        }
+        messages
     }
 }
 
@@ -513,15 +529,12 @@ impl Agent {
     }
 
     fn initial_messages(&self) -> RequestBuilder {
-        let mut messages = RequestBuilder::new();
+        let mut messages = self.config.initial_messages();
         if let Some(enable_thinking) = self.enable_thinking {
             messages = messages.enable_thinking(enable_thinking);
         }
         if let Some(reasoning_effort) = self.reasoning_effort {
             messages = messages.with_reasoning_effort(reasoning_effort);
-        }
-        if let Some(ref system) = self.config.system_prompt {
-            messages = messages.add_message(TextMessageRole::System, system);
         }
         messages
     }
@@ -745,6 +758,12 @@ impl AgentBuilder {
         self
     }
 
+    /// Limit the tokens generated per iteration. A cut-off step has the finish reason `length`.
+    pub fn with_max_tokens_per_step(mut self, max_tokens: usize) -> Self {
+        self.config.max_tokens_per_step = Some(max_tokens);
+        self
+    }
+
     /// Set the tool choice strategy
     pub fn with_tool_choice(mut self, choice: ToolChoice) -> Self {
         self.config.tool_choice = choice;
@@ -814,6 +833,7 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RequestLike;
 
     #[test]
     fn test_agent_config_default() {
@@ -821,6 +841,19 @@ mod tests {
         assert_eq!(config.max_iterations, 10);
         assert!(config.system_prompt.is_none());
         assert!(config.parallel_tool_execution);
+        assert!(config.max_tokens_per_step.is_none());
+    }
+
+    #[test]
+    fn test_max_tokens_per_step_reaches_the_request() {
+        for max_tokens_per_step in [None, Some(64)] {
+            let config = AgentConfig {
+                max_tokens_per_step,
+                ..Default::default()
+            };
+            let params = config.initial_messages().take_sampling_params();
+            assert_eq!(params.max_len, max_tokens_per_step);
+        }
     }
 
     #[test]

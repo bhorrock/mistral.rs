@@ -17,6 +17,8 @@ use mistralrs::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+const MAX_TOKENS_PER_STEP: usize = 1024;
+
 /// Weather information returned by the get_weather tool
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 struct WeatherInfo {
@@ -110,6 +112,7 @@ async fn main() -> Result<()> {
              Use them when needed to answer user questions accurately.",
         )
         .with_max_iterations(5)
+        .with_max_tokens_per_step(MAX_TOKENS_PER_STEP)
         .with_parallel_tool_execution(true) // Enable parallel tool execution (default)
         .register_tool(get_weather_tool_with_callback())
         .register_tool(web_search_tool_with_callback())
