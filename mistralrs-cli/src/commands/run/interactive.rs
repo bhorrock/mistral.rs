@@ -714,6 +714,7 @@ fn interactive_fallback_sample_parameters() -> SamplingParams {
         reasoning_max_tokens: None,
         stop_toks: None,
         ignore_eos: false,
+        repetition_detection: None,
         logits_bias: None,
         n_choices: 1,
         dry_params: Some(DrySamplingParams::default()),

@@ -215,14 +215,15 @@ pub use resource_plan::{
 };
 pub use response::*;
 pub use sampler::{
-    CustomLogitsProcessor, DrySamplingParams, ModelGenerationDefaults, SamplingParams, StopTokens,
-    TopLogprob,
+    CustomLogitsProcessor, DrySamplingParams, ModelGenerationDefaults, RepetitionDetectionParams,
+    SamplingParams, StopTokens, TopLogprob,
 };
 pub use scheduler::{
     DefaultSchedulerMethod, SchedulerConfig, DEFAULT_MAX_DECODE_STEPS_BEFORE_PREFILL,
     DEFAULT_MAX_NUM_BATCHED_TOKENS, DEFAULT_MAX_PREFILL_CHUNK_TOKENS,
 };
 pub use search::{SearchCallback, SearchFunctionParameters, SearchResult};
+pub use sequence::REPETITION_FINISH_REASON;
 use serde::Serialize;
 pub use speculative::{
     reserve_external_mtp_memory, reserve_external_mtp_memory_with_runtime, MtpConfig,

@@ -161,6 +161,7 @@ fn make_test_sequence_with_seed(seed: Option<u64>) -> Sequence {
         ignore_eos: false,
         eos_tokens: vec![],
         sampling_seed: seed,
+        repetition_detection: None,
     })
 }
 
@@ -316,6 +317,30 @@ fn add_test_media(seq: &mut Sequence) {
         None,
         None,
     );
+}
+
+#[test]
+fn repetition_stops_after_the_other_stop_conditions() {
+    let mut seq = make_test_sequence();
+    // The prompt is not part of the output, however repetitive it is.
+    seq.tokens = vec![7; 32];
+    seq.prompt_len = seq.tokens.len();
+    seq.repetition_detection = Some(RepetitionDetectionParams {
+        max_pattern_size: 2,
+        min_pattern_size: 1,
+        min_count: 3,
+    });
+    assert_eq!(seq.is_done(7, None, 1024), None);
+
+    seq.tokens.extend([7, 7]);
+    assert_eq!(seq.is_done(8, None, 1024), None);
+    let stop = seq.is_done(7, None, 1024).unwrap();
+    assert_eq!(stop, StopReason::Repetition);
+    assert_eq!(stop.to_string(), REPETITION_FINISH_REASON);
+
+    assert_eq!(seq.is_done(7, Some(&[7]), 1024), Some(StopReason::Eos));
+    seq.max_len = Some(3);
+    assert_eq!(seq.is_done(7, None, 1024), Some(StopReason::Length(3)));
 }
 
 #[test]

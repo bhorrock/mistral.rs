@@ -821,5 +821,6 @@ fn new_dummy_seq(
         ignore_eos: false,
         eos_tokens: eos_toks,
         sampling_seed: None,
+        repetition_detection: None,
     })
 }

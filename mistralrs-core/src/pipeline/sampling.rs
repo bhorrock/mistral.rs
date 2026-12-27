@@ -599,7 +599,8 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 | crate::sequence::StopReason::StopTok(_)
                 | crate::sequence::StopReason::StopString { .. }
                 | crate::sequence::StopReason::Canceled
-                | crate::sequence::StopReason::ToolCalls => seq.completion_text(),
+                | crate::sequence::StopReason::ToolCalls
+                | crate::sequence::StopReason::Repetition => seq.completion_text(),
                 crate::sequence::StopReason::GeneratedImage
                 | crate::sequence::StopReason::GeneratedSpeech => {
                     candle_core::bail!("Stop reason was `GeneratedImage`.")
@@ -1686,6 +1687,7 @@ pub(crate) mod tests {
             ignore_eos,
             eos_tokens: vec![],
             sampling_seed: None,
+            repetition_detection: None,
         })
     }
 
@@ -1739,6 +1741,7 @@ pub(crate) mod tests {
             ignore_eos: false,
             eos_tokens: vec![],
             sampling_seed: Some(seed),
+            repetition_detection: None,
         })
     }
 

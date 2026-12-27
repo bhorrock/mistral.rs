@@ -18,6 +18,10 @@ use tokenizers::Tokenizer;
 static DRY_SEQUENCE_BREAKERS: LazyLock<Vec<String>> =
     LazyLock::new(|| ["\n", ":", "\"", "*"].map(String::from).to_vec());
 const SUPPRESS_TOKEN_LOGIT_BIAS: f32 = -1.0e9;
+const DEFAULT_REPETITION_MAX_PATTERN_SIZE: usize = 128;
+const DEFAULT_REPETITION_MIN_PATTERN_SIZE: usize = 5;
+const DEFAULT_REPETITION_MIN_COUNT: usize = 8;
+const MIN_REPETITION_COUNT: usize = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 /// Optional generation defaults parsed from a model's `generation_config.json`.
@@ -78,6 +82,9 @@ pub struct SamplingParams {
     pub logits_bias: Option<HashMap<u32, f32>>,
     pub n_choices: usize,
     pub dry_params: Option<DrySamplingParams>,
+    /// Stop when the output ends in a repeating token pattern.
+    #[serde(default)]
+    pub repetition_detection: Option<RepetitionDetectionParams>,
 }
 
 impl SamplingParams {
@@ -104,6 +111,7 @@ impl SamplingParams {
             logits_bias: None,
             n_choices: 1,
             dry_params: None,
+            repetition_detection: None,
         }
     }
 
@@ -128,6 +136,7 @@ impl SamplingParams {
             logits_bias: None,
             n_choices: 1,
             dry_params: None,
+            repetition_detection: None,
         }
     }
 
@@ -185,6 +194,54 @@ impl SamplingParams {
                     .or_insert(SUPPRESS_TOKEN_LOGIT_BIAS);
             }
         }
+    }
+}
+
+/// Stops generation once the newest tokens are one pattern repeated `min_count` times in a row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepetitionDetectionParams {
+    /// Longest pattern to look for, in tokens.
+    pub max_pattern_size: usize,
+    /// Shortest pattern to look for, in tokens. Shorter loops still match at a multiple of their length.
+    pub min_pattern_size: usize,
+    /// Consecutive copies needed to stop, at least 2.
+    pub min_count: usize,
+}
+
+impl Default for RepetitionDetectionParams {
+    fn default() -> Self {
+        Self {
+            max_pattern_size: DEFAULT_REPETITION_MAX_PATTERN_SIZE,
+            min_pattern_size: DEFAULT_REPETITION_MIN_PATTERN_SIZE,
+            min_count: DEFAULT_REPETITION_MIN_COUNT,
+        }
+    }
+}
+
+impl RepetitionDetectionParams {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.min_pattern_size >= 1 && self.min_pattern_size <= self.max_pattern_size,
+            "`repetition_detection` requires 1 <= `min_pattern_size` <= `max_pattern_size`"
+        );
+        anyhow::ensure!(
+            self.min_count >= MIN_REPETITION_COUNT,
+            "`repetition_detection` requires `min_count` >= {MIN_REPETITION_COUNT}"
+        );
+        Ok(())
+    }
+
+    /// Whether `tokens` followed by `next` ends in a repeating pattern.
+    pub(crate) fn matches(&self, tokens: &[u32], next: u32) -> bool {
+        (self.min_pattern_size..=self.max_pattern_size)
+            .map_while(|size| {
+                let tail_len = size.checked_mul(self.min_count)? - 1;
+                Some((size, &tokens[tokens.len().checked_sub(tail_len)?..]))
+            })
+            // A tail made of copies of one pattern equals itself shifted by the pattern size.
+            .any(|(size, tail)| {
+                tail[tail.len() - size] == next && tail[size..] == tail[..tail.len() - size]
+            })
     }
 }
 

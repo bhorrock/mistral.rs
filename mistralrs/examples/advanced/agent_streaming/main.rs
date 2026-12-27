@@ -185,6 +185,9 @@ async fn main() -> Result<()> {
                             "Agent reached maximum iterations without producing a final response."
                         )?;
                     }
+                    AgentStopReason::Repetition => {
+                        println!("Agent stopped because the reply kept repeating itself.");
+                    }
                     AgentStopReason::NoAction => {
                         writeln!(handle, "Agent produced no response.")?;
                     }

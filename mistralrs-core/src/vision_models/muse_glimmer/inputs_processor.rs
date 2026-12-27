@@ -1207,6 +1207,7 @@ mod tests {
             ignore_eos: false,
             eos_tokens: vec![],
             sampling_seed: None,
+            repetition_detection: None,
         })
     }
 

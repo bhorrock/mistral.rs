@@ -259,6 +259,7 @@ pub fn parse_request(
                 logits_bias: oairequest.logit_bias,
                 n_choices: oairequest.n_choices,
                 dry_params,
+                repetition_detection: None,
             },
             seed: oairequest.seed,
             response: tx,

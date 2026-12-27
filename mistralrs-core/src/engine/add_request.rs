@@ -424,6 +424,9 @@ impl Engine {
         };
         let speech_request = matches!(request.messages, RequestMessage::SpeechGeneration { .. });
         handle_request_error!(request.validate_reasoning_budget(), request.response);
+        if let Some(params) = &request.sampling_params.repetition_detection {
+            handle_request_error!(params.validate(), request.response);
+        }
         if request.sampling_params.reasoning_max_tokens.is_some() {
             let supported = {
                 let pipeline = get_mut_arcmutex!(self.pipeline);
@@ -924,6 +927,7 @@ impl Engine {
                 ignore_eos: request.sampling_params.ignore_eos,
                 eos_tokens: eos_toks,
                 sampling_seed: choice_seed(request.seed, response_index),
+                repetition_detection: request.sampling_params.repetition_detection,
             });
             seq.set_audio_output(request.audio_output);
             seq.decision = decision.clone();
