@@ -440,8 +440,12 @@ fn coerce_arguments_by_schema(
                 }
                 continue;
             }
-            let param_type = properties
-                .get(key)
+            let property = properties.get(key);
+            if raw.eq_ignore_ascii_case("null") && property.is_some_and(allows_null) {
+                *value = Value::Null;
+                continue;
+            }
+            let param_type = property
                 .and_then(|property| property.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("string");
@@ -450,6 +454,20 @@ fn coerce_arguments_by_schema(
         call.function.arguments = serde_json::to_string(&arguments)?;
     }
     Ok(())
+}
+
+// Unions have no single `type`, so they would otherwise count as strings.
+fn allows_null(schema: &Value) -> bool {
+    let listed = match schema.get("type") {
+        Some(Value::String(ty)) => ty == "null",
+        Some(Value::Array(types)) => types.iter().any(|ty| ty == "null"),
+        _ => false,
+    };
+    listed
+        || ["anyOf", "oneOf"].iter().any(|key| {
+            let variants = schema.get(key).and_then(Value::as_array);
+            variants.is_some_and(|variants| variants.iter().any(allows_null))
+        })
 }
 
 fn coerce_param_value(raw: &str, param_type: &str) -> Value {
@@ -1017,6 +1035,30 @@ mod tests {
             .unwrap();
         let args: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
         assert_eq!(args["note"], json!("null"));
+    }
+
+    #[test]
+    fn literal_null_stays_text_only_for_plain_strings() {
+        for (schema, expected) in [
+            (json!({"type": "string"}), json!("null")),
+            (json!({}), json!("null")),
+            (json!({"type": ["string", "null"]}), Value::Null),
+            (json!({"type": ["integer", "null"]}), Value::Null),
+            (
+                json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
+                Value::Null,
+            ),
+            (json!({"type": "integer"}), Value::Null),
+        ] {
+            let mut tools = minicpm5_tools(false);
+            tools[0].function.parameters = Some(
+                serde_json::from_value(json!({"type": "object", "properties": {"v": schema}}))
+                    .unwrap(),
+            );
+            let call = r#"<function name="weather"><param name="v">null</param></function>"#;
+            let (_, calls) = minicpm5_calls(&tools, call);
+            assert_eq!(calls, [("weather".into(), json!({"v": expected}))]);
+        }
     }
 
     #[test]
