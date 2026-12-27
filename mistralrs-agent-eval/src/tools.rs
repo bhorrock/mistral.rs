@@ -35,6 +35,7 @@ pub struct Execution {
     pub arguments: Value,
     pub schema_error: Option<String>,
     pub faulted: bool,
+    pub result: Option<String>,
     /// Run by the stronger model after a handover.
     pub by_expert: bool,
 }
@@ -195,29 +196,29 @@ pub fn execute(state: &SharedState, name: &str, raw_arguments: &str) -> Result<S
         Some(schema) => schema_error(&schema, &arguments),
         None => Some(format!("unknown tool {name}")),
     };
-    let fault = {
-        let mut state = state.lock().unwrap();
-        let fault = match state.fault.as_mut() {
-            Some(fault) if fault.tool == name && fault.times > 0 => {
-                fault.times -= 1;
-                Some(fault.error.clone())
-            }
-            _ => None,
-        };
-        let by_expert = state.expert_active;
-        state.executions.push(Execution {
-            name: name.to_owned(),
-            arguments: arguments.clone(),
-            schema_error,
-            faulted: fault.is_some(),
-            by_expert,
-        });
-        fault
+    let mut state = state.lock().unwrap();
+    let fault = match state.fault.as_mut() {
+        Some(fault) if fault.tool == name && fault.times > 0 => {
+            fault.times -= 1;
+            Some(fault.error.clone())
+        }
+        _ => None,
     };
-    if let Some(error) = fault {
-        bail!("{error}");
-    }
-    Ok(respond(name, &arguments)?.to_string())
+    let faulted = fault.is_some();
+    let response = match fault {
+        Some(error) => Err(anyhow::anyhow!(error)),
+        None => respond(name, &arguments).map(|value| value.to_string()),
+    };
+    let by_expert = state.expert_active;
+    state.executions.push(Execution {
+        name: name.to_owned(),
+        arguments: arguments.clone(),
+        schema_error,
+        faulted,
+        result: response.as_ref().ok().cloned(),
+        by_expert,
+    });
+    response
 }
 
 fn execute_with_retries(state: &SharedState, name: &str, raw_arguments: &str) -> Result<String> {

@@ -1,11 +1,16 @@
 //! A small core model that can hand a request to a stronger model on a server.
+use anyhow::Result;
 use clap::ValueEnum;
 use mistralrs::{CalledFunction, Function, Tool, ToolCallbackType, ToolType};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::fmt::Write;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use std::time::Instant;
+use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::oneshot;
 
 use crate::remote::RemoteAgent;
 use crate::score::Observed;
@@ -45,6 +50,8 @@ impl Policy {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
     Chosen,
+    /// The expert refused a planned call.
+    Refused,
     RejectedCall,
     FailedCall,
     CutOff,
@@ -65,9 +72,42 @@ pub struct Expert {
     pub escalate: bool,
 }
 
+/// Which of the core's calls the expert must approve before they run.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Check {
+    /// Calls that move the robot or store something.
+    Risky,
+    All,
+}
+
+impl Check {
+    fn covers(self, name: &str) -> bool {
+        self == Self::All || matches!(name, "move" | "set_pose" | "remember")
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Verdict {
+    pub name: String,
+    pub arguments: String,
+    pub approved: bool,
+    pub reply: String,
+    pub seconds: f64,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
+/// What the core's tools ask of the runner while the core waits.
+pub enum Event {
+    HandOver(String),
+    Review(CalledFunction, oneshot::Sender<()>),
+}
+
+type Wait = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+
 /// The call never returns: the caller drops the core's turn once the brief arrives.
-pub fn tool(strict: Option<bool>) -> ((Tool, ToolCallbackType), UnboundedReceiver<String>) {
-    let (sender, receiver) = unbounded_channel();
+pub fn tool(strict: Option<bool>, events: UnboundedSender<Event>) -> (Tool, ToolCallbackType) {
     let tool = Tool {
         tp: ToolType::Function,
         function: Function {
@@ -77,23 +117,98 @@ pub fn tool(strict: Option<bool>) -> ((Tool, ToolCallbackType), UnboundedReceive
             strict,
         },
     };
-    let callback = move |call: CalledFunction| {
-        let sender = sender.clone();
-        let brief = serde_json::from_str::<serde_json::Value>(&call.arguments)
+    let callback = move |call: CalledFunction| -> Wait {
+        let events = events.clone();
+        let brief = serde_json::from_str::<Value>(&call.arguments)
             .ok()
             .and_then(|arguments| Some(arguments["task"].as_str()?.to_owned()))
             .unwrap_or_default();
-        let wait: std::pin::Pin<Box<dyn std::future::Future<Output = _> + Send>> =
-            Box::pin(async move {
-                sender.send(brief)?;
-                std::future::pending().await
-            });
-        wait
+        Box::pin(async move {
+            events.send(Event::HandOver(brief))?;
+            std::future::pending().await
+        })
     };
-    (
-        (tool, ToolCallbackType::Async(Arc::new(callback))),
-        receiver,
-    )
+    (tool, ToolCallbackType::Async(Arc::new(callback)))
+}
+
+/// Hold covered calls until the runner approves them; a refused call never runs.
+pub fn checked(
+    tools: Vec<(Tool, ToolCallbackType)>,
+    check: Check,
+    events: &UnboundedSender<Event>,
+) -> Vec<(Tool, ToolCallbackType)> {
+    tools
+        .into_iter()
+        .map(|(tool, callback)| match callback {
+            ToolCallbackType::Sync(run) if check.covers(&tool.function.name) => {
+                let events = events.clone();
+                let callback = move |call: CalledFunction| -> Wait {
+                    let (events, run) = (events.clone(), Arc::clone(&run));
+                    Box::pin(async move {
+                        let (approve, approved) = oneshot::channel();
+                        events.send(Event::Review(call.clone(), approve))?;
+                        approved.await?;
+                        run(&call, &Default::default())
+                    })
+                };
+                (tool, ToolCallbackType::Async(Arc::new(callback)))
+            }
+            callback => (tool, callback),
+        })
+        .collect()
+}
+
+const REVIEW_PROMPT: &str = "You check one planned tool call of a small robot assistant before it \
+runs. Approve it only if the user's request calls for this call, now, with these values. Reject it \
+if a value was guessed, changed or mixed up, if the request is unclear or the tools cannot do what \
+it asks, or if the call is not needed. A correct step of a longer request is fine. Finish with one \
+last line: APPROVE, or REJECT: and a short reason.";
+
+impl Expert {
+    pub async fn review(
+        &self,
+        request: &str,
+        call: &CalledFunction,
+        done: &[Execution],
+    ) -> Result<Verdict> {
+        let start = Instant::now();
+        let tools = self.agent.definitions();
+        let question = format!(
+            "User's request: {request}\n\nTools: {}\n\n{}\n\nPlanned call: {} {}",
+            json!(tools),
+            history(done),
+            call.name,
+            call.arguments
+        );
+        let answer = self.agent.ask(REVIEW_PROMPT, &question).await?;
+        let reply = answer.text;
+        let last = reply.trim().lines().last().unwrap_or_default();
+        Ok(Verdict {
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            // Anything but a clear approval counts as a refusal.
+            approved: last.trim_matches(['*', '.', ' ']) == "APPROVE",
+            reply,
+            seconds: start.elapsed().as_secs_f64(),
+            prompt_tokens: answer.prompt_tokens,
+            completion_tokens: answer.completion_tokens,
+        })
+    }
+}
+
+fn history(done: &[Execution]) -> String {
+    if done.is_empty() {
+        return "Nothing has been done yet.".to_owned();
+    }
+    let mut text = "Tool calls already made, do not repeat the ones that worked:".to_owned();
+    for call in done {
+        let outcome = match &call.result {
+            Some(result) => format!("returned {result}"),
+            None => "failed".to_owned(),
+        };
+        write!(text, " {} {} {outcome};", call.name, call.arguments).unwrap();
+    }
+    text
 }
 
 /// Signs of trouble a program can see without judging the answer.
@@ -117,15 +232,7 @@ pub fn expert_prompt(request: &str, brief: Option<&str>, done: &[Execution]) -> 
     if let Some(brief) = brief.filter(|brief| !brief.trim().is_empty()) {
         write!(prompt, " Its note, which may be wrong: {}", json!(brief)).unwrap();
     }
-    if done.is_empty() {
-        prompt.push_str(" Nothing has been done yet.");
-    } else {
-        prompt.push_str(" Tool calls already made, do not repeat the ones that worked:");
-        for call in done {
-            let outcome = if call.faulted { "failed" } else { "worked" };
-            write!(prompt, " {} {} {outcome};", call.name, call.arguments).unwrap();
-        }
-    }
+    write!(prompt, " {}", history(done)).unwrap();
     prompt.push(']');
     prompt
 }

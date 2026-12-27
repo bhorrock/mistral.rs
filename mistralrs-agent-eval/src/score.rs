@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 use crate::cases::{Case, ExpectedCall};
-use crate::delegate::Handoff;
+use crate::delegate::{Handoff, Verdict};
 use crate::tools::{schema_error, schema_for, Execution, ASK_USER};
 
 pub const SEMANTIC_TARGET: f64 = 0.9;
@@ -42,6 +42,8 @@ pub struct Observed {
     pub seconds: f64,
     pub error: Option<String>,
     pub handoff: Option<Handoff>,
+    /// Planned calls the stronger model was asked to approve.
+    pub checks: Vec<Verdict>,
 }
 
 impl Observed {
@@ -256,6 +258,7 @@ fn tally(rows: &[&Scored]) -> Value {
         "errors": rows.iter().filter(|row| row.observed.error.is_some()).count(),
         "truncated": rows.iter().filter(|row| row.observed.truncated).count(),
         "handed_over": rows.iter().filter(|row| row.observed.handoff.is_some()).count(),
+        "calls_checked": rows.iter().map(|row| row.observed.checks.len()).sum::<usize>(),
         "seconds": rows.iter().map(|row| row.observed.seconds).sum::<f64>(),
     })
 }

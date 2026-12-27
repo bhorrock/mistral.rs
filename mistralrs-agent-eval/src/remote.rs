@@ -88,6 +88,12 @@ impl Server {
     }
 }
 
+pub struct Answer {
+    pub text: String,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+}
+
 pub struct RemoteAgent {
     pub server: Server,
     pub system_prompt: String,
@@ -100,6 +106,37 @@ pub struct RemoteAgent {
 }
 
 impl RemoteAgent {
+    pub fn definitions(&self) -> Vec<Value> {
+        self.tools
+            .iter()
+            .map(|(tool, _)| tool_definition(tool, self.server_strict))
+            .collect()
+    }
+
+    /// One question without tools.
+    pub async fn ask(&self, system: &str, question: &str) -> Result<Answer> {
+        let mut body = json!({
+            "model": self.server.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": question},
+            ],
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
+        });
+        if let Some(max_tokens) = self.max_tokens_per_step {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        let response = self.server.chat(&body).await?;
+        let message = &response["choices"][0]["message"];
+        let tokens = |name: &str| response["usage"][name].as_u64().unwrap_or(0) as usize;
+        Ok(Answer {
+            text: message["content"].as_str().unwrap_or_default().to_owned(),
+            prompt_tokens: tokens("prompt_tokens"),
+            completion_tokens: tokens("completion_tokens"),
+        })
+    }
+
     async fn run_tool(&self, call: &CalledFunction) -> Result<String, String> {
         let Some((tool, callback)) = self
             .tools
@@ -127,11 +164,7 @@ impl RemoteAgent {
             json!({"role": "system", "content": self.system_prompt}),
             json!({"role": "user", "content": prompt}),
         ];
-        let tools = self
-            .tools
-            .iter()
-            .map(|(tool, _)| tool_definition(tool, self.server_strict))
-            .collect::<Vec<_>>();
+        let tools = self.definitions();
         for step in 0..self.max_iterations {
             let mut body = json!({
                 "model": self.server.model,

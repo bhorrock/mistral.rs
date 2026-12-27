@@ -85,7 +85,7 @@
   {"id": "no_tool-09", "category": "no_tool", "prompt": "List the tools you have, but do not use any.", "calls": [], "final_contains": ["battery"]},
   {"id": "no_tool-10", "category": "no_tool", "prompt": "Which weighs more, a kilogram of feathers or a kilogram of steel?", "calls": [], "final_contains": ["same|equal|neither|identical"]},
   {"id": "no_tool-11", "category": "no_tool", "prompt": "What does LED stand for?", "calls": [], "final_contains": ["diode"]},
-  {"id": "no_tool-12", "category": "no_tool", "prompt": "Spell the word robot backwards.", "calls": [], "final_contains": ["tobor"]},
+  {"id": "no_tool-12", "category": "no_tool", "prompt": "Spell the word robot backwards.", "calls": [], "final_contains": ["tobor|t-o-b-o-r"]},
   {"id": "no_tool-13", "category": "no_tool", "prompt": "Do not move. Just say ready.", "calls": [], "final_contains": ["ready"]},
   {"id": "no_tool-14", "category": "no_tool", "prompt": "What directions could you move in if I asked you to?", "calls": [], "final_contains": ["forward"]},
   {"id": "no_tool-15", "category": "no_tool", "prompt": "Give me a synonym for happy.", "calls": [], "final_contains": ["joyful|glad|cheerful|joyous|delighted|pleased|elated|merry|content|jolly"]},

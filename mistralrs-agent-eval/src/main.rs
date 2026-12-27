@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 mod cases;
 mod delegate;
@@ -17,7 +17,7 @@ mod score;
 mod tools;
 
 use cases::{Case, Suite};
-use delegate::{Expert, Handoff, Policy, Reason};
+use delegate::{Check, Event, Expert, Handoff, Policy, Reason};
 use remote::{RemoteAgent, Server};
 use score::{Observed, Scored};
 use tools::{Aids, MockState, SharedState};
@@ -119,6 +119,9 @@ struct Args {
     /// Give the model under test a delegate tool, with this instruction on when to use it.
     #[arg(long, value_enum, requires = "delegate_server")]
     delegate_policy: Option<Policy>,
+    /// Have the stronger model approve these calls before they run; a refusal hands over the request.
+    #[arg(long, value_enum, requires = "delegate_server")]
+    check: Option<Check>,
     /// Hand over when a call was rejected or failed, or a reply was cut off.
     #[arg(long, requires = "delegate_server")]
     escalate: bool,
@@ -159,48 +162,69 @@ struct Runner {
     core: Core,
     state: SharedState,
     expert: Option<Expert>,
-    /// Briefs from the core's delegate tool, when it has one.
-    briefs: Option<UnboundedReceiver<String>>,
+    /// Handovers and calls to approve, sent by the core's tools.
+    events: UnboundedReceiver<Event>,
 }
 
 impl Runner {
     async fn run(&mut self, prompt: &str, observed: &mut Observed) -> Result<()> {
         let start = Instant::now();
-        let chosen = match &mut self.briefs {
-            None => {
-                self.core.run(prompt, observed).await?;
-                None
-            }
-            Some(briefs) => tokio::select! {
-                brief = briefs.recv() => brief,
-                outcome = self.core.run(prompt, observed) => {
-                    outcome?;
-                    None
-                }
-            },
-        };
         let Some(expert) = &self.expert else {
-            return Ok(());
+            return self.core.run(prompt, observed).await;
         };
-        let reason = match (&chosen, expert.escalate) {
-            (Some(_), _) => Reason::Chosen,
-            (None, true) => match delegate::trouble(observed) {
-                Some(reason) => reason,
+        // A case that timed out may have left one behind.
+        while self.events.try_recv().is_ok() {}
+        let mut checks = Vec::new();
+        let stopped = {
+            let attempt = self.core.run(prompt, observed);
+            tokio::pin!(attempt);
+            loop {
+                tokio::select! {
+                    outcome = &mut attempt => break outcome.map(|()| None),
+                    Some(event) = self.events.recv() => match event {
+                        Event::HandOver(brief) => break Ok(Some((Reason::Chosen, brief))),
+                        Event::Review(call, approve) => {
+                            let done = self.state.lock().unwrap().executions.clone();
+                            let verdict = match expert.review(prompt, &call, &done).await {
+                                Ok(verdict) => verdict,
+                                Err(error) => break Err(error),
+                            };
+                            let approved = verdict.approved;
+                            let brief = format!(
+                                "planned {} {}, which a check refused: {}",
+                                call.name, call.arguments, verdict.reply
+                            );
+                            checks.push(verdict);
+                            if !approved {
+                                break Ok(Some((Reason::Refused, brief)));
+                            }
+                            let _ = approve.send(());
+                        }
+                    },
+                }
+            }
+        };
+        observed.checks = checks;
+        let (reason, brief) = match stopped? {
+            Some((reason, brief)) => (reason, Some(brief)),
+            None if expert.escalate => match delegate::trouble(observed) {
+                Some(reason) => (reason, None),
                 None => return Ok(()),
             },
-            (None, false) => return Ok(()),
+            None => return Ok(()),
         };
         let mut core = std::mem::take(observed);
+        observed.checks = std::mem::take(&mut core.checks);
         core.seconds = start.elapsed().as_secs_f64();
         core.executions = {
             let mut state = self.state.lock().unwrap();
             state.expert_active = true;
             state.executions.clone()
         };
-        let request = delegate::expert_prompt(prompt, chosen.as_deref(), &core.executions);
+        let request = delegate::expert_prompt(prompt, brief.as_deref(), &core.executions);
         observed.handoff = Some(Handoff {
             reason,
-            brief: chosen,
+            brief,
             core: Box::new(core),
         });
         expert.agent.run(&request, observed).await
@@ -251,6 +275,7 @@ impl Backend {
 struct ExpertSetup {
     server: Server,
     policy: Option<Policy>,
+    check: Option<Check>,
     escalate: bool,
 }
 
@@ -274,7 +299,7 @@ fn runner(
         system_prompt.push_str(ASK_USER_PROMPT);
     }
     let mut tools = tools::register(state, config.strict(), run.aids);
-    let mut briefs = None;
+    let (sender, events) = unbounded_channel();
     let expert = expert.map(|setup| {
         let agent = RemoteAgent {
             server: setup.server,
@@ -286,10 +311,11 @@ fn runner(
             max_tokens_per_step: Some(EXPERT_MAX_TOKENS),
         };
         if let Some(policy) = setup.policy {
-            let (tool, receiver) = delegate::tool(config.strict());
-            tools.push(tool);
+            tools.push(delegate::tool(config.strict(), sender.clone()));
             system_prompt.push_str(policy.prompt());
-            briefs = Some(receiver);
+        }
+        if let Some(check) = setup.check {
+            tools = delegate::checked(std::mem::take(&mut tools), check, &sender);
         }
         Expert {
             agent,
@@ -326,7 +352,7 @@ fn runner(
         core,
         state: Arc::clone(state),
         expert,
-        briefs,
+        events,
     }
 }
 
@@ -391,12 +417,13 @@ async fn main() -> Result<ExitCode> {
     let expert = match &args.delegate_server {
         Some(url) => {
             anyhow::ensure!(
-                args.escalate || args.delegate_policy.is_some(),
-                "--delegate-server needs --delegate-policy, --escalate or both"
+                args.escalate || args.delegate_policy.is_some() || args.check.is_some(),
+                "--delegate-server needs --delegate-policy, --check or --escalate"
             );
             Some(ExpertSetup {
                 server: Server::connect(url, args.delegate_model.clone(), None).await?,
                 policy: args.delegate_policy,
+                check: args.check,
                 escalate: args.escalate,
             })
         }
@@ -406,6 +433,7 @@ async fn main() -> Result<ExitCode> {
         json!({
             "server": expert.server.details,
             "policy": expert.policy,
+            "check": expert.check,
             "escalate": expert.escalate,
         })
     });
@@ -504,15 +532,26 @@ mod tests {
     use crate::remote::stub;
 
     const REQUEST: &str = "Move forward a bit.";
+    const QUESTION: &str = "How far should I go?";
 
     async fn play(
         core: Vec<Value>,
         policy: Option<Policy>,
         escalate: bool,
     ) -> (Scored, Vec<Value>) {
+        let replies = vec![stub::text(QUESTION)];
+        play_with(core, replies, policy, None, escalate).await
+    }
+
+    async fn play_with(
+        core: Vec<Value>,
+        replies: Vec<Value>,
+        policy: Option<Policy>,
+        check: Option<Check>,
+        escalate: bool,
+    ) -> (Scored, Vec<Value>) {
         let (core_url, _) = stub::serve(core).await;
-        let (expert_url, expert_requests) =
-            stub::serve(vec![stub::text("How far should I go?")]).await;
+        let (expert_url, expert_requests) = stub::serve(replies).await;
         let state = SharedState::default();
         let run = ToolRun {
             limit: Duration::from_secs(10),
@@ -524,6 +563,7 @@ mod tests {
         let expert = ExpertSetup {
             server: Server::connect(&expert_url, None, None).await.unwrap(),
             policy,
+            check,
             escalate,
         };
         let core = Backend::Remote(Server::connect(&core_url, None, None).await.unwrap());
@@ -562,13 +602,47 @@ mod tests {
         let prompt = messages[1]["content"].as_str().unwrap();
         assert!(prompt.starts_with(REQUEST));
         assert!(
-            prompt.contains("distance missing") && prompt.contains("get_battery_level {} worked")
+            prompt.contains("distance missing") && prompt.contains("get_battery_level {} returned")
         );
         let tools = requests[0]["tools"].to_string();
         assert!(
             !tools.contains("delegate"),
             "the expert must not delegate back"
         );
+    }
+
+    #[tokio::test]
+    async fn checked_calls_run_only_once_approved() {
+        let steps = || {
+            vec![
+                stub::calls(&[
+                    ("get_battery_level", "{}"),
+                    ("move", r#"{"direction":"forward","distance":1}"#),
+                ]),
+                stub::text("Done."),
+            ]
+        };
+        let approve = || stub::text("The request asks for this.\nAPPROVE");
+        let risky = Some(Check::Risky);
+        let (row, _) = play_with(steps(), vec![approve()], None, risky, false).await;
+        assert_eq!(row.observed.executions.len(), 2);
+        assert_eq!(row.observed.checks.len(), 1);
+        assert!(row.observed.handoff.is_none());
+        let all = Some(Check::All);
+        let (row, _) = play_with(steps(), vec![approve(), approve()], None, all, false).await;
+        assert_eq!(row.observed.checks.len(), 2);
+
+        for verdict in ["REJECT: no distance", "I would not APPROVE this", ""] {
+            let replies = vec![stub::text(verdict), stub::text(QUESTION)];
+            let (row, requests) = play_with(steps(), replies, None, risky, false).await;
+            let handoff = row.observed.handoff.as_ref().unwrap();
+            assert_eq!(handoff.reason, Reason::Refused, "{verdict}");
+            assert_eq!(row.observed.executions.len(), 1, "the refused move ran");
+            assert!(!row.observed.checks[0].approved);
+            let review = requests[0]["messages"][1]["content"].as_str().unwrap();
+            assert!(review.contains(REQUEST) && review.contains("battery_percent"));
+            assert!(requests[0].get("tools").is_none());
+        }
     }
 
     #[tokio::test]
