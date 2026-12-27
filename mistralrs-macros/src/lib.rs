@@ -279,7 +279,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
 
             /// Returns the Tool definition for this function
             #fn_vis fn #tool_fn_name() -> mistralrs::Tool {
-                let mut properties = std::collections::HashMap::<String, serde_json::Value>::new();
+                let mut properties = serde_json::Map::new();
 
                 #(#property_schemas)*
 
@@ -342,7 +342,7 @@ fn generate_tool_impl(args: ToolArgs, input_fn: ItemFn) -> syn::Result<TokenStre
 
             /// Returns the Tool definition for this function
             #fn_vis fn #tool_fn_name() -> mistralrs::Tool {
-                let mut properties = std::collections::HashMap::<String, serde_json::Value>::new();
+                let mut properties = serde_json::Map::new();
 
                 #(#property_schemas)*
 
