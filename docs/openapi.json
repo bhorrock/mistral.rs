@@ -5080,7 +5080,7 @@
               "boolean",
               "null"
             ],
-            "description": "When `true`, the tool's `parameters` JSON schema is enforced on the\ngenerated arguments via constrained decoding (llguidance)."
+            "description": "When `true`, constrain generated arguments with llguidance where the\nwire format supports it, and validate arguments before registered tool\nexecution. XML formats currently constrain a subset during decoding."
           }
         }
       },
