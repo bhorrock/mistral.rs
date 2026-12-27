@@ -31,6 +31,8 @@ If a tool returns an error, follow the advice in the error. \
 When the work is done, answer in one short sentence that includes any values the tools returned.";
 
 const ASK_USER_PROMPT: &str = " To ask the user something, call ask_user.";
+const PLAIN_ANSWERS_PROMPT: &str =
+    " Answer ordinary questions from your own knowledge, without tools.";
 
 /// A runs a build of milestone 1; B and C run milestone 2.
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -134,6 +136,12 @@ struct Args {
     /// Repeat failed calls that are safe to repeat; movement is never repeated.
     #[arg(long)]
     auto_retry: bool,
+    /// Tell the model to answer ordinary questions from its own knowledge.
+    #[arg(long)]
+    plain_answers: bool,
+    /// Refuse movement unless the user's request gives a distance.
+    #[arg(long)]
+    distance_check: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -214,6 +222,7 @@ async fn run_case(
     limit: Duration,
 ) -> Scored {
     *state.lock().unwrap() = MockState {
+        request: case.prompt.clone(),
         fault: case.fault.clone(),
         ..Default::default()
     };
@@ -272,6 +281,9 @@ fn runner(
     let mut system_prompt = SYSTEM_PROMPT.to_owned();
     if run.aids.ask_user {
         system_prompt.push_str(ASK_USER_PROMPT);
+    }
+    if run.aids.plain_answers {
+        system_prompt.push_str(PLAIN_ANSWERS_PROMPT);
     }
     let mut tools = tools::register(state, config.strict(), run.aids);
     let mut briefs = None;
@@ -421,6 +433,8 @@ async fn main() -> Result<ExitCode> {
         aids: Aids {
             ask_user: args.ask_user,
             auto_retry: args.auto_retry,
+            plain_answers: args.plain_answers,
+            distance_check: args.distance_check,
         },
     };
     let mut case_suite = Suite::Planned;

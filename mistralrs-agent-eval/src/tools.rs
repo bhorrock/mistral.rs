@@ -21,12 +21,37 @@ const REPEATABLE: [&str; 4] = [
     "remember",
 ];
 const MAX_AUTO_RETRIES: usize = 2;
+const MOVE: &str = "move";
+const NO_DISTANCE: &str =
+    "refused: the user did not say how far to move. Do not choose a distance. \
+Ask the user how far to move.";
+const LENGTH_UNITS: [&str; 11] = [
+    "m",
+    "metre",
+    "metres",
+    "meter",
+    "meters",
+    "cm",
+    "centimetre",
+    "centimetres",
+    "centimeter",
+    "centimeters",
+    "mm",
+];
+const AMOUNTS: [&str; 14] = [
+    "a", "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+    "half", "quarter",
+];
 
 /// Agent-side help offered on top of the robot tools.
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub struct Aids {
     pub ask_user: bool,
     pub auto_retry: bool,
+    /// Say in the prompt that ordinary questions need no tool.
+    pub plain_answers: bool,
+    /// Refuse movement unless the user's own words give a distance.
+    pub distance_check: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -42,6 +67,7 @@ pub struct Execution {
 #[derive(Default)]
 pub struct MockState {
     pub executions: Vec<Execution>,
+    pub request: String,
     pub fault: Option<Fault>,
     pub expert_active: bool,
 }
@@ -220,6 +246,22 @@ pub fn execute(state: &SharedState, name: &str, raw_arguments: &str) -> Result<S
     Ok(respond(name, &arguments)?.to_string())
 }
 
+/// Looks for an amount directly before a length unit, as in "75 cm", "2m" or "two and a half metres".
+fn states_distance(request: &str) -> bool {
+    let request = request.to_lowercase();
+    let words = request
+        .split(|c: char| !c.is_alphanumeric() && c != '.')
+        .map(|word| word.trim_matches('.'))
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let is_amount = |word: &str| word.parse::<f64>().is_ok() || AMOUNTS.contains(&word);
+    words.iter().enumerate().any(|(index, word)| {
+        let unit = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+        LENGTH_UNITS.contains(&unit)
+            && (unit.len() < word.len() || index > 0 && is_amount(words[index - 1]))
+    })
+}
+
 fn execute_with_retries(state: &SharedState, name: &str, raw_arguments: &str) -> Result<String> {
     let mut result = execute(state, name, raw_arguments);
     for _ in 0..MAX_AUTO_RETRIES {
@@ -258,8 +300,15 @@ pub fn register(
             } else {
                 execute
             };
-            let callback =
-                move |call: &CalledFunction, _: &_| run(&state, &call.name, &call.arguments);
+            let callback = move |call: &CalledFunction, _: &_| {
+                if aids.distance_check
+                    && call.name == MOVE
+                    && !states_distance(&state.lock().unwrap().request)
+                {
+                    bail!("{NO_DISTANCE}");
+                }
+                run(&state, &call.name, &call.arguments)
+            };
             (tool, ToolCallbackType::Sync(Arc::new(callback)))
         })
         .collect()
@@ -268,6 +317,47 @@ pub fn register(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn movement_needs_a_distance_from_the_user() {
+        for (request, allowed) in [
+            ("Move forward.", false),
+            ("Move somewhere nice.", false),
+            ("If the reading is under 1, move backward.", false),
+            ("Move forward 0.5 metres.", true),
+            ("Go two and a half metres to the right.", true),
+            ("Drive ahead 150cm.", true),
+        ] {
+            let state = SharedState::default();
+            state.lock().unwrap().request = request.to_owned();
+            let aids = Aids {
+                distance_check: true,
+                ..Default::default()
+            };
+            let tools = register(&state, Some(true), aids);
+            let (_, callback) = tools.iter().find(|(t, _)| t.function.name == MOVE).unwrap();
+            let ToolCallbackType::Sync(callback) = callback else {
+                panic!("expected a sync callback");
+            };
+            let call = CalledFunction {
+                name: MOVE.to_owned(),
+                arguments: r#"{"direction":"forward","distance":1}"#.to_owned(),
+            };
+            let result = callback(&call, &Default::default());
+            assert_eq!(result.is_ok(), allowed, "{request}");
+            let runs = state.lock().unwrap().executions.len();
+            assert_eq!(runs, usize::from(allowed), "{request}");
+        }
+    }
+
+    #[test]
+    fn stated_distances_in_the_planned_cases_are_recognised() {
+        for case in crate::cases::load(crate::cases::Suite::Planned).unwrap() {
+            if case.calls.iter().any(|call| call.name == MOVE) {
+                assert!(states_distance(&case.prompt), "{}", case.id);
+            }
+        }
+    }
 
     #[test]
     fn auto_retry_repeats_safe_calls_but_never_movement() {
