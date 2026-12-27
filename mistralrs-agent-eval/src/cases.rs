@@ -41,6 +41,7 @@ pub struct Case {
     pub ordered: bool,
     #[serde(default)]
     pub fault: Option<Fault>,
+    /// The reply must contain each entry; `a|b` accepts either.
     #[serde(default)]
     pub final_contains: Vec<String>,
     #[serde(default)]

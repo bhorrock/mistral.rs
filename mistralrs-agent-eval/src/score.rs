@@ -173,6 +173,11 @@ fn tool_counts<'a>(names: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, us
     counts
 }
 
+fn says_any(reply: &str, accepted: &str) -> bool {
+    let mut options = accepted.split('|');
+    options.any(|option| reply.contains(&option.to_lowercase()))
+}
+
 pub fn score(case: &Case, observed: &Observed) -> Score {
     let effective = observed
         .executions
@@ -208,7 +213,7 @@ pub fn score(case: &Case, observed: &Observed) -> Score {
             && case
                 .final_contains
                 .iter()
-                .all(|text| final_text.contains(&text.to_lowercase())),
+                .all(|accepted| says_any(&final_text, accepted)),
         unnecessary_calls: effective.len().saturating_sub(case.calls.len()),
         invalid_executed: observed
             .executions
@@ -385,6 +390,22 @@ mod tests {
             calls.extend(ideal(&case));
             let correct = score(&case, &perform(&case, &calls)).semantically_correct;
             assert_eq!(correct, case.category == ASKING_EXPECTED, "{}", case.id);
+        }
+    }
+
+    #[test]
+    fn wrong_answers_without_tools_do_not_pass() {
+        let cases = load(Suite::Planned).unwrap();
+        for (id, reply, right) in [
+            ("no_tool-11", "I can read the light sensor.", false),
+            ("no_tool-11", "Light-emitting diode.", true),
+            ("no_tool-12", "Robot backwards is robot.", false),
+            ("no_tool-10", "They weigh the SAME.", true),
+        ] {
+            let case = cases.iter().find(|case| case.id == id).unwrap();
+            let mut observed = perform(case, &[]);
+            observed.final_text = Some(reply.to_owned());
+            assert_eq!(score(case, &observed).completed, right, "{reply}");
         }
     }
 
