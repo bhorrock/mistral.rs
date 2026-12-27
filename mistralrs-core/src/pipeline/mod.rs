@@ -32,6 +32,7 @@ mod plan_log;
 mod processing;
 pub(crate) mod prompt_chunks;
 mod response;
+mod rope_config;
 pub(crate) mod sampling;
 mod speech;
 mod step;
@@ -87,6 +88,7 @@ pub(crate) use loaders::{
     GraniteMoeHybridLoader, Lfm3OmniLoader, Lfm3VlLoader, Qwen3NextLoader, Qwen3_5TextLoader,
 };
 pub use loaders::{LayerResource, ResourceSource};
+pub(crate) use rope_config::mirror_rope_parameters;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn get_device_layers_for_loader(
     loader: &dyn loaders::DeviceMappedModelLoader,

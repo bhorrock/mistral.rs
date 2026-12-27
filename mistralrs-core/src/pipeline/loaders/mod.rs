@@ -48,6 +48,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::pipeline::mirror_rope_parameters;
 use anyhow::Result;
 use as_any::AsAny;
 use candle_core::{DType, Device};
@@ -108,6 +109,7 @@ pub(crate) fn load_model_config(
 ) -> Result<String> {
     let config = std::fs::read_to_string(config_path)?;
     let config = inject_auxiliary_model_configs(&config, config_path)?;
+    let config = mirror_rope_parameters(&config)?;
     if !use_checkpoint_quantization {
         return Ok(config);
     }

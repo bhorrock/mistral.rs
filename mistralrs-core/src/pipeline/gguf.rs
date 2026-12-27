@@ -34,6 +34,7 @@ use crate::lora::Ordering;
 use crate::pipeline::chat_template::{calculate_eos_tokens, BeginEndUnkPadTok, GenerationConfig};
 use crate::pipeline::hf::{build_api, get_file, list_repo_files};
 use crate::pipeline::loaders::{stamp_qk_rope_layout, DeviceMappedModelLoader};
+use crate::pipeline::mirror_rope_parameters;
 use crate::pipeline::multimodal::{
     MultimodalLoaderBuilder, MultimodalSpecificConfig, PreparedMultimodalSource,
 };
@@ -892,7 +893,7 @@ impl GGUFLoader {
         let config = prepare_native_multimodal_config(
             spec,
             &loader_type,
-            &fs::read_to_string(paths.get_config_filename())?,
+            &mirror_rope_parameters(&fs::read_to_string(paths.get_config_filename())?)?,
         )?;
         let config = stamp_qk_rope_layout(&config, rope_pairing)?;
         if let Some(validate) = spec.validate_multimodal_config {
@@ -1653,7 +1654,7 @@ fn read_external_config(
             )?;
             Ok(Some(serde_json::to_string(&value)?))
         } else {
-            Ok(Some(config))
+            Ok(Some(mirror_rope_parameters(&config)?))
         }
     }
 }
