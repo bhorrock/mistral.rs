@@ -121,6 +121,64 @@ impl RemoteAgent {
         }
     }
 
+    async fn step(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        thinking: bool,
+        observed: &mut Observed,
+    ) -> Result<Value> {
+        let mut body = json!({
+            "model": self.server.model,
+            "messages": messages,
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": thinking},
+        });
+        // Some servers reject an empty tool list.
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!("auto");
+        }
+        if let Some(max_tokens) = self.max_tokens_per_step {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        let mut response = self.server.chat(&body).await?;
+        let choice = response["choices"]
+            .get(0)
+            .context("no choices in response")?;
+        let message = &choice["message"];
+        let reasoning = message["reasoning_content"]
+            .as_str()
+            .or(message["reasoning"].as_str())
+            .map(str::to_owned);
+        observed.record_reply(
+            message["content"].as_str().map(str::to_owned),
+            reasoning,
+            choice["finish_reason"].as_str().unwrap_or_default(),
+            response["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize,
+            response["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize,
+        );
+        observed.iterations += 1;
+        Ok(response["choices"][0]["message"].take())
+    }
+
+    /// One reply with no tools attached.
+    pub async fn ask(
+        &self,
+        system_prompt: &str,
+        prompt: &str,
+        thinking: bool,
+        observed: &mut Observed,
+    ) -> Result<()> {
+        let messages = [
+            json!({"role": "system", "content": system_prompt}),
+            json!({"role": "user", "content": prompt}),
+        ];
+        let message = self.step(&messages, &[], thinking, observed).await?;
+        observed.finish(message["content"].as_str().map(str::to_owned));
+        Ok(())
+    }
+
     /// Everything seen so far stays in `observed` if a later step fails or is cancelled.
     pub async fn run(&self, prompt: &str, observed: &mut Observed) -> Result<()> {
         let mut messages = vec![
@@ -133,43 +191,17 @@ impl RemoteAgent {
             .map(|(tool, _)| tool_definition(tool, self.server_strict))
             .collect::<Vec<_>>();
         for step in 0..self.max_iterations {
-            let mut body = json!({
-                "model": self.server.model,
-                "messages": messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "temperature": 0,
-                "chat_template_kwargs": {"enable_thinking": self.thinking},
-            });
-            if let Some(max_tokens) = self.max_tokens_per_step {
-                body["max_tokens"] = json!(max_tokens);
-            }
-            let response = self.server.chat(&body).await?;
-            let choice = response["choices"]
-                .get(0)
-                .context("no choices in response")?;
-            let message = &choice["message"];
+            let message = self
+                .step(&messages, &tools, self.thinking, observed)
+                .await?;
             let text = message["content"].as_str().map(str::to_owned);
-            let reasoning = message["reasoning_content"]
-                .as_str()
-                .or(message["reasoning"].as_str())
-                .map(str::to_owned);
-            observed.record_reply(
-                text.clone(),
-                reasoning,
-                choice["finish_reason"].as_str().unwrap_or_default(),
-                response["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize,
-                response["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize,
-            );
-            observed.iterations = step + 1;
 
             let calls = message["tool_calls"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default();
             if calls.is_empty() {
-                observed.finished = text.is_some() && !observed.truncated;
-                observed.final_text = text;
+                observed.finish(text);
                 return Ok(());
             }
             let mut history = Vec::new();

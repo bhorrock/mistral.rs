@@ -1,7 +1,9 @@
 //! Staged evaluation of a local GGUF model through the public agent API.
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
-use mistralrs::{Agent, AgentBuilder, GgufModelBuilder, MemoryGoal, Model};
+use mistralrs::{
+    Agent, AgentBuilder, GgufModelBuilder, MemoryGoal, Model, RequestBuilder, TextMessageRole,
+};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,12 +16,14 @@ mod delegate;
 mod inference;
 mod remote;
 mod score;
+mod sort;
 mod tools;
 
 use cases::{Case, Suite};
 use delegate::{Expert, Handoff, Policy, Reason};
 use remote::{RemoteAgent, Server};
 use score::{Observed, Scored};
+use sort::{SortMode, Sorted};
 use tools::{Aids, MockState, SharedState};
 
 const MAX_ITERATIONS: usize = 8;
@@ -142,6 +146,9 @@ struct Args {
     /// Refuse movement unless the user's request gives a distance.
     #[arg(long)]
     distance_check: bool,
+    /// First ask the model, without tools, whether a request needs the robot; if not, answer it without tools.
+    #[arg(long, value_enum)]
+    sort: Option<SortMode>,
     #[command(subcommand)]
     command: Command,
 }
@@ -161,6 +168,41 @@ impl Core {
             Self::Remote(agent) => agent.run(prompt, observed).await,
         }
     }
+
+    /// One reply with no tools attached.
+    async fn ask(
+        &self,
+        system_prompt: &str,
+        prompt: &str,
+        thinking: bool,
+        observed: &mut Observed,
+    ) -> Result<()> {
+        let agent = match self {
+            Self::Local(agent) => agent,
+            Self::Remote(agent) => {
+                return agent.ask(system_prompt, prompt, thinking, observed).await;
+            }
+        };
+        let mut request = RequestBuilder::new()
+            .enable_thinking(thinking)
+            .add_message(TextMessageRole::System, system_prompt)
+            .add_message(TextMessageRole::User, prompt);
+        if let Some(max_tokens) = agent.config().max_tokens_per_step {
+            request = request.set_sampler_max_len(max_tokens);
+        }
+        let response = agent.model().send_chat_request(request).await?;
+        let choice = response.choices.first().context("no choices in response")?;
+        observed.record_reply(
+            choice.message.content.clone(),
+            choice.message.reasoning_content.clone(),
+            &choice.finish_reason,
+            response.usage.prompt_tokens,
+            response.usage.completion_tokens,
+        );
+        observed.iterations += 1;
+        observed.finish(choice.message.content.clone());
+        Ok(())
+    }
 }
 
 struct Runner {
@@ -169,10 +211,38 @@ struct Runner {
     expert: Option<Expert>,
     /// Briefs from the core's delegate tool, when it has one.
     briefs: Option<UnboundedReceiver<String>>,
+    sort: Option<SortMode>,
+    thinking: bool,
 }
 
 impl Runner {
     async fn run(&mut self, prompt: &str, observed: &mut Observed) -> Result<()> {
+        let Some(mode) = self.sort else {
+            return self.run_with_tools(prompt, observed).await;
+        };
+        let start = Instant::now();
+        let mut sorter = Observed::default();
+        self.core
+            .ask(
+                sort::SORT_PROMPT,
+                prompt,
+                mode == SortMode::Thinking,
+                &mut sorter,
+            )
+            .await?;
+        let sorted = Sorted::new(sorter, start.elapsed().as_secs_f64());
+        let outcome = if sorted.chat {
+            self.core
+                .ask(sort::CHAT_PROMPT, prompt, self.thinking, observed)
+                .await
+        } else {
+            self.run_with_tools(prompt, observed).await
+        };
+        observed.sorted = Some(sorted);
+        outcome
+    }
+
+    async fn run_with_tools(&mut self, prompt: &str, observed: &mut Observed) -> Result<()> {
         let start = Instant::now();
         let chosen = match &mut self.briefs {
             None => {
@@ -269,6 +339,7 @@ struct ToolRun {
     thinking: bool,
     server_strict: bool,
     aids: Aids,
+    sort: Option<SortMode>,
 }
 
 fn runner(
@@ -339,6 +410,8 @@ fn runner(
         state: Arc::clone(state),
         expert,
         briefs,
+        sort: run.sort,
+        thinking: run.thinking,
     }
 }
 
@@ -436,6 +509,7 @@ async fn main() -> Result<ExitCode> {
             plain_answers: args.plain_answers,
             distance_check: args.distance_check,
         },
+        sort: args.sort,
     };
     let mut case_suite = Suite::Planned;
     let (stage, config, (results, passed)) = match args.command {
@@ -494,6 +568,7 @@ async fn main() -> Result<ExitCode> {
         "suite": case_suite,
         "thinking": run.thinking,
         "aids": run.aids,
+        "sort": run.sort,
         "load_seconds": load_seconds,
         "passed": passed,
         "results": results,
@@ -534,6 +609,7 @@ mod tests {
             thinking: true,
             server_strict: false,
             aids: Aids::default(),
+            sort: None,
         };
         let expert = ExpertSetup {
             server: Server::connect(&expert_url, None, None).await.unwrap(),
@@ -583,6 +659,33 @@ mod tests {
             !tools.contains("delegate"),
             "the expert must not delegate back"
         );
+    }
+
+    #[tokio::test]
+    async fn sorting_hides_the_tools_from_ordinary_questions_only() {
+        let answer = || stub::text("Ducks say how far.");
+        for (verdict, chat) in [("CHAT", true), ("ROBOT", false), ("CHAT or ROBOT?", false)] {
+            let (url, requests) = stub::serve(vec![stub::text(verdict), answer()]).await;
+            let state = SharedState::default();
+            let run = ToolRun {
+                limit: Duration::from_secs(10),
+                max_tokens_per_step: None,
+                thinking: true,
+                server_strict: false,
+                aids: Aids::default(),
+                sort: Some(SortMode::Quick),
+            };
+            let core = Backend::Remote(Server::connect(&url, None, None).await.unwrap());
+            let mut runner = runner(core, &state, Config::C, &run, None);
+            let mut observed = Observed::default();
+            runner.run(REQUEST, &mut observed).await.unwrap();
+            assert_eq!(observed.sorted.as_ref().unwrap().chat, chat, "{verdict}");
+            assert!(observed.finished);
+            assert_eq!(observed.iterations, 1);
+            let requests = requests.lock().unwrap();
+            assert!(requests[0]["tools"].is_null());
+            assert_eq!(requests[1]["tools"].is_null(), chat, "{verdict}");
+        }
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use crate::cases::{Case, ExpectedCall};
 use crate::delegate::Handoff;
+use crate::sort::Sorted;
 use crate::tools::{schema_error, schema_for, Execution, ASK_USER};
 
 pub const SEMANTIC_TARGET: f64 = 0.9;
@@ -42,6 +43,7 @@ pub struct Observed {
     pub seconds: f64,
     pub error: Option<String>,
     pub handoff: Option<Handoff>,
+    pub sorted: Option<Sorted>,
 }
 
 impl Observed {
@@ -83,6 +85,12 @@ impl Observed {
         self.truncated |= finish_reason == LENGTH_LIMIT;
         self.prompt_tokens += prompt_tokens;
         self.completion_tokens += completion_tokens;
+    }
+
+    /// Ends a run that has no further tool calls.
+    pub fn finish(&mut self, text: Option<String>) {
+        self.finished = text.is_some() && !self.truncated;
+        self.final_text = text;
     }
 
     pub fn record_call(
@@ -250,6 +258,7 @@ fn tally(rows: &[&Scored]) -> Value {
         "retries": sum(|s| s.retries),
         "errors": rows.iter().filter(|row| row.observed.error.is_some()).count(),
         "truncated": rows.iter().filter(|row| row.observed.truncated).count(),
+        "sorted_as_chat": rows.iter().filter(|row| row.observed.sorted.as_ref().is_some_and(|sorted| sorted.chat)).count(),
         "handed_over": rows.iter().filter(|row| row.observed.handoff.is_some()).count(),
         "seconds": rows.iter().map(|row| row.observed.seconds).sum::<f64>(),
     })
