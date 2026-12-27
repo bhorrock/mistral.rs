@@ -167,14 +167,23 @@ last line: APPROVE, or REJECT: and a short reason.";
 impl Expert {
     pub async fn review(
         &self,
+        conversation: &[Value],
         request: &str,
         call: &CalledFunction,
         done: &[Execution],
     ) -> Result<Verdict> {
         let start = Instant::now();
         let tools = self.agent.definitions();
+        let earlier = if conversation.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "Conversation before the request: {}\n\n",
+                json!(conversation)
+            )
+        };
         let question = format!(
-            "User's request: {request}\n\nTools: {}\n\n{}\n\nPlanned call: {} {}",
+            "{earlier}User's request: {request}\n\nTools: {}\n\n{}\n\nPlanned call: {} {}",
             json!(tools),
             history(done),
             call.name,

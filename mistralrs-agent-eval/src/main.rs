@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 mod cases;
+mod context;
 mod delegate;
 mod inference;
 mod remote;
@@ -18,7 +19,7 @@ mod tools;
 
 use cases::{Case, Suite};
 use delegate::{Check, Event, Expert, Handoff, Policy, Reason};
-use remote::{RemoteAgent, Server};
+use remote::{Endpoint, RemoteAgent, Server};
 use score::{Observed, Scored};
 use tools::{Aids, MockState, SharedState};
 
@@ -73,6 +74,14 @@ enum Command {
         category: Option<String>,
         #[arg(long, value_enum, default_value = "planned")]
         suite: Suite,
+    },
+    /// Stage 4: recall, tool choice, caching and recovery in long conversations.
+    Context {
+        /// Conversation lengths to test, in prompt tokens.
+        #[arg(long, value_delimiter = ',', default_value = "1000,2000,4000,8000")]
+        lengths: Vec<usize>,
+        #[arg(long, value_enum, default_value = "c", ignore_case = true)]
+        config: Config,
     },
 }
 
@@ -150,13 +159,17 @@ enum Core {
 }
 
 impl Core {
-    async fn run(&self, prompt: &str, observed: &mut Observed) -> Result<()> {
+    async fn run(&self, history: &[Value], prompt: &str, observed: &mut Observed) -> Result<()> {
         match self {
             Self::Local(agent) => {
+                anyhow::ensure!(
+                    history.is_empty(),
+                    "the agent API takes no earlier messages"
+                );
                 *observed = Observed::from_response(&agent.run(prompt).await?);
                 Ok(())
             }
-            Self::Remote(agent) => agent.run(prompt, observed).await,
+            Self::Remote(agent) => agent.run(history, prompt, observed).await,
         }
     }
 }
@@ -165,6 +178,8 @@ struct Runner {
     core: Core,
     state: SharedState,
     expert: Option<Expert>,
+    /// Messages from before the request.
+    history: Vec<Value>,
     /// Handovers and calls to approve, sent by the core's tools.
     events: UnboundedReceiver<Event>,
 }
@@ -173,13 +188,13 @@ impl Runner {
     async fn run(&mut self, prompt: &str, observed: &mut Observed) -> Result<()> {
         let start = Instant::now();
         let Some(expert) = &self.expert else {
-            return self.core.run(prompt, observed).await;
+            return self.core.run(&self.history, prompt, observed).await;
         };
         // A case that timed out may have left one behind.
         while self.events.try_recv().is_ok() {}
         let mut checks = Vec::new();
         let stopped = {
-            let attempt = self.core.run(prompt, observed);
+            let attempt = self.core.run(&self.history, prompt, observed);
             tokio::pin!(attempt);
             loop {
                 tokio::select! {
@@ -188,7 +203,7 @@ impl Runner {
                         Event::HandOver(brief) => break Ok(Some((Reason::Chosen, brief))),
                         Event::Review(call, approve) => {
                             let done = self.state.lock().unwrap().executions.clone();
-                            let verdict = match expert.review(prompt, &call, &done).await {
+                            let verdict = match expert.review(&self.history, prompt, &call, &done).await {
                                 Ok(verdict) => verdict,
                                 Err(error) => break Err(error),
                             };
@@ -230,7 +245,7 @@ impl Runner {
             brief,
             core: Box::new(core),
         });
-        expert.agent.run(&request, observed).await
+        expert.agent.run(&self.history, &request, observed).await
     }
 }
 
@@ -264,6 +279,8 @@ async fn run_case(
 
 enum Backend {
     Local(Model),
+    /// A local model driven by our own loop, so a request can follow a long conversation.
+    Conversation(Arc<Model>),
     Remote(Server),
 }
 
@@ -271,11 +288,13 @@ impl Backend {
     fn local(&self) -> Result<&Model> {
         match self {
             Self::Local(model) => Ok(model),
+            Self::Conversation(model) => Ok(model),
             Self::Remote(_) => bail!("this command needs a local model, not --server"),
         }
     }
 }
 
+#[derive(Clone)]
 struct ExpertSetup {
     server: Server,
     policy: Option<Policy>,
@@ -313,7 +332,7 @@ fn runner(
     };
     let expert = expert.map(|setup| {
         let agent = RemoteAgent {
-            server: setup.server,
+            endpoint: Endpoint::Server(setup.server),
             system_prompt: system_prompt.clone(),
             tools: guarded(tools.clone()),
             thinking: true,
@@ -334,16 +353,20 @@ fn runner(
         }
     });
     let tools = guarded(tools);
-    let core = match backend {
-        Backend::Remote(server) => Core::Remote(Box::new(RemoteAgent {
-            server,
+    let own_loop = |endpoint, system_prompt, tools| {
+        Core::Remote(Box::new(RemoteAgent {
+            endpoint,
             system_prompt,
             tools,
             thinking: run.thinking,
             server_strict: run.server_strict,
             max_iterations: MAX_ITERATIONS,
             max_tokens_per_step: run.max_tokens_per_step,
-        })),
+        }))
+    };
+    let core = match backend {
+        Backend::Remote(server) => own_loop(Endpoint::Server(server), system_prompt, tools),
+        Backend::Conversation(model) => own_loop(Endpoint::Local(model), system_prompt, tools),
         Backend::Local(model) => {
             let mut builder = AgentBuilder::new(model)
                 .with_enable_thinking(run.thinking)
@@ -364,6 +387,7 @@ fn runner(
         core,
         state: Arc::clone(state),
         expert,
+        history: Vec::new(),
         events,
     }
 }
@@ -423,8 +447,8 @@ async fn main() -> Result<ExitCode> {
     let start = Instant::now();
     let backend = connect(&args).await?;
     let server = match &backend {
-        Backend::Local(_) => Value::Null,
         Backend::Remote(server) => server.details.clone(),
+        Backend::Local(_) | Backend::Conversation(_) => Value::Null,
     };
     let expert = match &args.delegate_server {
         Some(url) => {
@@ -502,6 +526,31 @@ async fn main() -> Result<ExitCode> {
                 "tools",
                 Some(config),
                 run_tools(backend, config, cases, &run, expert).await,
+            )
+        }
+        Command::Context {
+            ref lengths,
+            config,
+        } => {
+            let Backend::Local(model) = backend else {
+                bail!("this command needs a local model, not --server");
+            };
+            let plan = context::Plan {
+                lengths,
+                max_model_len: args.max_model_len,
+                config,
+                run: &run,
+                expert,
+                saved: args.output.with_extension("saved.json"),
+            };
+            let reload = async || match connect(&args).await? {
+                Backend::Local(model) => Ok(Arc::new(model)),
+                _ => bail!("expected a local model"),
+            };
+            (
+                "context",
+                Some(config),
+                context::run(&plan, Arc::new(model), reload).await?,
             )
         }
     };

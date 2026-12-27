@@ -1,10 +1,15 @@
-//! The same agent loop as `mistralrs::Agent`, against an OpenAI-compatible server.
+//! The same agent loop as `mistralrs::Agent`, on a server or on a local model with earlier messages.
 use anyhow::{bail, Context, Result};
-use mistralrs::{CalledFunction, Tool, ToolCallbackType};
+use mistralrs::{
+    CalledFunction, Model, RequestBuilder, TextMessageRole, Tool, ToolCallResponse, ToolCallType,
+    ToolCallbackType, ToolChoice,
+};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
-use crate::score::Observed;
+use crate::score::{Observed, StepUsage};
 
+#[derive(Clone)]
 pub struct Server {
     client: reqwest::Client,
     /// API root, normally ending in `/v1`.
@@ -88,6 +93,76 @@ impl Server {
     }
 }
 
+pub enum Endpoint {
+    Server(Server),
+    Local(Arc<Model>),
+}
+
+impl Endpoint {
+    fn model(&self) -> &str {
+        match self {
+            Self::Server(server) => &server.model,
+            Self::Local(_) => "local",
+        }
+    }
+
+    async fn chat(&self, body: &Value, tools: &[(Tool, ToolCallbackType)]) -> Result<Value> {
+        let model = match self {
+            Self::Server(server) => return server.chat(body).await,
+            Self::Local(model) => model,
+        };
+        let mut request = local_messages(body["messages"].as_array().context("no messages")?);
+        if let Some(thinking) = body["chat_template_kwargs"]["enable_thinking"].as_bool() {
+            request = request.enable_thinking(thinking);
+        }
+        if let Some(max_tokens) = body["max_tokens"].as_u64() {
+            request = request.set_sampler_max_len(max_tokens as usize);
+        }
+        if body.get("tools").is_some() {
+            request = request
+                .set_tools(tools.iter().map(|(tool, _)| tool.clone()).collect())
+                .set_tool_choice(ToolChoice::Auto);
+        }
+        Ok(serde_json::to_value(
+            model.send_chat_request(request).await?,
+        )?)
+    }
+}
+
+fn local_messages(messages: &[Value]) -> RequestBuilder {
+    let mut request = RequestBuilder::new();
+    for message in messages {
+        let content = message["content"].as_str().unwrap_or_default();
+        let field = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        request = match (message["role"].as_str(), message["tool_calls"].as_array()) {
+            (Some("system"), _) => request.add_message(TextMessageRole::System, content),
+            (Some("tool"), _) => request.add_tool_message(content, field(&message["tool_call_id"])),
+            (Some("assistant"), Some(calls)) => {
+                let calls = calls
+                    .iter()
+                    .enumerate()
+                    .map(|(index, call)| ToolCallResponse {
+                        index,
+                        id: field(&call["id"]),
+                        tp: ToolCallType::Function,
+                        function: CalledFunction {
+                            name: field(&call["function"]["name"]),
+                            arguments: field(&call["function"]["arguments"]),
+                        },
+                    });
+                request.add_message_with_tool_call(
+                    TextMessageRole::Assistant,
+                    content,
+                    calls.collect(),
+                )
+            }
+            (Some("assistant"), None) => request.add_message(TextMessageRole::Assistant, content),
+            _ => request.add_message(TextMessageRole::User, content),
+        };
+    }
+    request
+}
+
 pub struct Answer {
     pub text: String,
     pub prompt_tokens: usize,
@@ -95,7 +170,7 @@ pub struct Answer {
 }
 
 pub struct RemoteAgent {
-    pub server: Server,
+    pub endpoint: Endpoint,
     pub system_prompt: String,
     pub tools: Vec<(Tool, ToolCallbackType)>,
     pub thinking: bool,
@@ -116,7 +191,7 @@ impl RemoteAgent {
     /// One question without tools.
     pub async fn ask(&self, system: &str, question: &str) -> Result<Answer> {
         let mut body = json!({
-            "model": self.server.model,
+            "model": self.endpoint.model(),
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": question},
@@ -127,7 +202,7 @@ impl RemoteAgent {
         if let Some(max_tokens) = self.max_tokens_per_step {
             body["max_tokens"] = json!(max_tokens);
         }
-        let response = self.server.chat(&body).await?;
+        let response = self.endpoint.chat(&body, &self.tools).await?;
         let message = &response["choices"][0]["message"];
         let tokens = |name: &str| response["usage"][name].as_u64().unwrap_or(0) as usize;
         Ok(Answer {
@@ -135,6 +210,25 @@ impl RemoteAgent {
             prompt_tokens: tokens("prompt_tokens"),
             completion_tokens: tokens("completion_tokens"),
         })
+    }
+
+    /// Prompt length of a conversation, as the model counts it.
+    pub async fn prompt_tokens(&self, history: &[Value]) -> Result<usize> {
+        let mut messages = vec![json!({"role": "system", "content": self.system_prompt})];
+        messages.extend_from_slice(history);
+        messages.push(json!({"role": "user", "content": "Hello"}));
+        let body = json!({
+            "model": self.endpoint.model(),
+            "messages": messages,
+            "tools": self.definitions(),
+            "tool_choice": "auto",
+            "temperature": 0,
+            "max_tokens": 1,
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
+        });
+        let response = self.endpoint.chat(&body, &self.tools).await?;
+        let tokens = response["usage"]["prompt_tokens"].as_u64();
+        Ok(tokens.context("no prompt token count")? as usize)
     }
 
     async fn run_tool(&self, call: &CalledFunction) -> Result<String, String> {
@@ -159,15 +253,19 @@ impl RemoteAgent {
     }
 
     /// Everything seen so far stays in `observed` if a later step fails or is cancelled.
-    pub async fn run(&self, prompt: &str, observed: &mut Observed) -> Result<()> {
-        let mut messages = vec![
-            json!({"role": "system", "content": self.system_prompt}),
-            json!({"role": "user", "content": prompt}),
-        ];
+    pub async fn run(
+        &self,
+        history: &[Value],
+        prompt: &str,
+        observed: &mut Observed,
+    ) -> Result<()> {
+        let mut messages = vec![json!({"role": "system", "content": self.system_prompt})];
+        messages.extend_from_slice(history);
+        messages.push(json!({"role": "user", "content": prompt}));
         let tools = self.definitions();
         for step in 0..self.max_iterations {
             let mut body = json!({
-                "model": self.server.model,
+                "model": self.endpoint.model(),
                 "messages": messages,
                 "tools": tools,
                 "tool_choice": "auto",
@@ -177,7 +275,7 @@ impl RemoteAgent {
             if let Some(max_tokens) = self.max_tokens_per_step {
                 body["max_tokens"] = json!(max_tokens);
             }
-            let response = self.server.chat(&body).await?;
+            let response = self.endpoint.chat(&body, &self.tools).await?;
             let choice = response["choices"]
                 .get(0)
                 .context("no choices in response")?;
@@ -195,6 +293,13 @@ impl RemoteAgent {
                 response["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize,
             );
             observed.iterations = step + 1;
+            let usage = &response["usage"];
+            observed.usage.push(StepUsage {
+                prompt_tokens: usage["prompt_tokens"].as_u64().unwrap_or(0) as usize,
+                cached_tokens: usage["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0) as usize,
+            });
 
             let calls = message["tool_calls"]
                 .as_array()
@@ -341,7 +446,7 @@ mod tests {
             .is_err());
         let state = SharedState::default();
         let agent = RemoteAgent {
-            server: Server::connect(&url, None, None).await.unwrap(),
+            endpoint: Endpoint::Server(Server::connect(&url, None, None).await.unwrap()),
             system_prompt: "Be brief.".into(),
             tools: register(&state, Some(true), Aids::default()),
             thinking: true,
@@ -350,7 +455,7 @@ mod tests {
             max_tokens_per_step: Some(64),
         };
         let mut observed = Observed::default();
-        agent.run("Battery?", &mut observed).await.unwrap();
+        agent.run(&[], "Battery?", &mut observed).await.unwrap();
 
         assert!(observed.finished);
         assert_eq!(observed.final_text.as_deref(), Some("It is at 73%."));

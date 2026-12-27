@@ -25,6 +25,13 @@ pub struct Emitted {
     pub result: Result<String, String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StepUsage {
+    pub prompt_tokens: usize,
+    /// Prompt tokens reused from an earlier request.
+    pub cached_tokens: usize,
+}
+
 /// What a run did, reduced to plain data so scoring needs no model.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Observed {
@@ -39,6 +46,8 @@ pub struct Observed {
     pub iterations: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
+    /// Per step; only the server and conversation loops fill it.
+    pub usage: Vec<StepUsage>,
     pub seconds: f64,
     pub error: Option<String>,
     pub handoff: Option<Handoff>,
