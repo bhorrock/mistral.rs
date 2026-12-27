@@ -125,16 +125,11 @@ impl RemoteAgent {
             json!({"role": "system", "content": self.system_prompt}),
             json!({"role": "user", "content": prompt}),
         ];
-        let mut tools = self
+        let tools = self
             .tools
             .iter()
-            .map(|(tool, _)| tool.clone())
+            .map(|(tool, _)| tool_definition(tool, self.server_strict))
             .collect::<Vec<_>>();
-        if !self.server_strict {
-            tools
-                .iter_mut()
-                .for_each(|tool| tool.function.strict = None);
-        }
         for step in 0..self.max_iterations {
             let mut body = json!({
                 "model": self.server.model,
@@ -214,6 +209,26 @@ impl RemoteAgent {
         }
         Ok(())
     }
+}
+
+/// Fixed key order, the one mistral.rs uses for local prompts, so repeated runs send the same request.
+fn tool_definition(tool: &Tool, strict: bool) -> Value {
+    let mut parameters = serde_json::Map::new();
+    let schema = tool.function.parameters.as_ref();
+    for key in ["type", "properties", "required", "additionalProperties"] {
+        if let Some(value) = schema.and_then(|schema| schema.get(key)) {
+            parameters.insert(key.to_owned(), value.clone());
+        }
+    }
+    let mut function = json!({
+        "name": tool.function.name,
+        "description": tool.function.description,
+        "parameters": parameters,
+    });
+    if strict {
+        function["strict"] = json!(tool.function.strict);
+    }
+    json!({"type": "function", "function": function})
 }
 
 #[cfg(test)]
@@ -296,7 +311,13 @@ mod tests {
 
         let requests = requests.lock().unwrap();
         assert_eq!(requests[0]["chat_template_kwargs"]["enable_thinking"], true);
-        assert!(requests[0]["tools"][0]["function"]["strict"].is_null());
+        let sent = &requests[0]["tools"][1]["function"];
+        assert!(sent.get("strict").is_none());
+        let keys = sent["parameters"].as_object().unwrap().keys();
+        assert_eq!(
+            keys.collect::<Vec<_>>(),
+            ["type", "properties", "required", "additionalProperties"]
+        );
         let messages = requests[1]["messages"].as_array().unwrap();
         assert_eq!(messages.len(), 6);
         assert_eq!(messages[2]["tool_calls"][2]["function"]["arguments"], "{}");
