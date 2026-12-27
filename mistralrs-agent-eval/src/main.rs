@@ -542,6 +542,7 @@ async fn main() -> Result<ExitCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cases::Fault;
     use crate::remote::stub;
 
     const REQUEST: &str = "Move forward a bit.";
@@ -656,6 +657,49 @@ mod tests {
             assert!(review.contains(REQUEST) && review.contains("battery_percent"));
             assert!(requests[0].get("tools").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn the_check_sees_why_an_earlier_call_failed() {
+        let move_by = |distance| json!({"direction": "left", "distance": distance}).to_string();
+        let (first, second) = (move_by(4), move_by(1));
+        let (core_url, _) = stub::serve(vec![
+            stub::calls(&[("move", &first)]),
+            stub::calls(&[("move", &second)]),
+            stub::text("Done."),
+        ])
+        .await;
+        let approve = || stub::text("APPROVE");
+        let (expert_url, reviews) = stub::serve(vec![approve(), approve()]).await;
+        let state = SharedState::default();
+        state.lock().unwrap().fault = Some(Fault {
+            tool: "move".into(),
+            error: "blocked, use 1 metre".into(),
+            times: 1,
+        });
+        let run = ToolRun {
+            limit: Duration::from_secs(10),
+            max_tokens_per_step: None,
+            thinking: true,
+            server_strict: false,
+            aids: Aids::default(),
+        };
+        let expert = ExpertSetup {
+            server: Server::connect(&expert_url, None, None).await.unwrap(),
+            policy: None,
+            check: Some(Check::Risky),
+            escalate: false,
+        };
+        let core = Backend::Remote(Server::connect(&core_url, None, None).await.unwrap());
+        let mut runner = runner(core, &state, Config::C, &run, Some(expert));
+        let mut observed = Observed::default();
+        runner.run(REQUEST, &mut observed).await.unwrap();
+        let reviews = reviews.lock().unwrap();
+        let second = reviews[1]["messages"][1]["content"].as_str().unwrap();
+        assert!(
+            second.contains(r#"failed: "blocked, use 1 metre""#),
+            "{second}"
+        );
     }
 
     #[tokio::test]

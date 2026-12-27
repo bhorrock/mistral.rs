@@ -59,6 +59,7 @@ pub struct Execution {
     pub schema_error: Option<String>,
     pub faulted: bool,
     pub result: Option<String>,
+    pub error: Option<String>,
     /// Run by the stronger model after a handover.
     pub by_expert: bool,
 }
@@ -240,6 +241,7 @@ pub fn execute(state: &SharedState, name: &str, raw_arguments: &str) -> Result<S
         schema_error,
         faulted,
         result: response.as_ref().ok().cloned(),
+        error: response.as_ref().err().map(ToString::to_string),
         by_expert,
     });
     response

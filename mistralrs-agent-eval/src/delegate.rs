@@ -202,9 +202,10 @@ fn history(done: &[Execution]) -> String {
     }
     let mut text = "Tool calls already made, do not repeat the ones that worked:".to_owned();
     for call in done {
-        let outcome = match &call.result {
-            Some(result) => format!("returned {result}"),
-            None => "failed".to_owned(),
+        let outcome = match (&call.result, &call.error) {
+            (Some(result), _) => format!("returned {result}"),
+            (None, Some(error)) => format!("failed: {}", json!(error)),
+            (None, None) => "failed".to_owned(),
         };
         write!(text, " {} {} {outcome};", call.name, call.arguments).unwrap();
     }
