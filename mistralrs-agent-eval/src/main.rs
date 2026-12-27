@@ -137,6 +137,9 @@ struct Args {
     /// Repeat failed calls that are safe to repeat; movement is never repeated.
     #[arg(long)]
     auto_retry: bool,
+    /// Refuse movement unless the user's request gives a distance.
+    #[arg(long)]
+    distance_check: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -238,6 +241,7 @@ async fn run_case(
     limit: Duration,
 ) -> Scored {
     *state.lock().unwrap() = MockState {
+        request: case.prompt.clone(),
         fault: case.fault.clone(),
         ..Default::default()
     };
@@ -300,11 +304,18 @@ fn runner(
     }
     let mut tools = tools::register(state, config.strict(), run.aids);
     let (sender, events) = unbounded_channel();
+    let guarded = |tools| {
+        if run.aids.distance_check {
+            tools::require_distance(tools, state)
+        } else {
+            tools
+        }
+    };
     let expert = expert.map(|setup| {
         let agent = RemoteAgent {
             server: setup.server,
             system_prompt: system_prompt.clone(),
-            tools: tools.clone(),
+            tools: guarded(tools.clone()),
             thinking: true,
             server_strict: run.server_strict,
             max_iterations: MAX_ITERATIONS,
@@ -322,6 +333,7 @@ fn runner(
             escalate: setup.escalate,
         }
     });
+    let tools = guarded(tools);
     let core = match backend {
         Backend::Remote(server) => Core::Remote(Box::new(RemoteAgent {
             server,
@@ -449,6 +461,7 @@ async fn main() -> Result<ExitCode> {
         aids: Aids {
             ask_user: args.ask_user,
             auto_retry: args.auto_retry,
+            distance_check: args.distance_check,
         },
     };
     let mut case_suite = Suite::Planned;
@@ -643,6 +656,42 @@ mod tests {
             assert!(review.contains(REQUEST) && review.contains("battery_percent"));
             assert!(requests[0].get("tools").is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn a_move_without_a_distance_is_refused_before_the_expert_sees_it() {
+        let (core_url, _) = stub::serve(vec![
+            stub::calls(&[("move", r#"{"direction":"forward","distance":1}"#)]),
+            stub::text(QUESTION),
+        ])
+        .await;
+        let (expert_url, expert_requests) = stub::serve(vec![]).await;
+        let state = SharedState::default();
+        state.lock().unwrap().request = REQUEST.into();
+        let run = ToolRun {
+            limit: Duration::from_secs(10),
+            max_tokens_per_step: None,
+            thinking: true,
+            server_strict: false,
+            aids: Aids {
+                distance_check: true,
+                ..Default::default()
+            },
+        };
+        let expert = ExpertSetup {
+            server: Server::connect(&expert_url, None, None).await.unwrap(),
+            policy: None,
+            check: Some(Check::Risky),
+            escalate: false,
+        };
+        let core = Backend::Remote(Server::connect(&core_url, None, None).await.unwrap());
+        let mut runner = runner(core, &state, Config::C, &run, Some(expert));
+        let mut observed = Observed::default();
+        runner.run(REQUEST, &mut observed).await.unwrap();
+        assert!(observed.emitted[0].result.is_err());
+        assert!(observed.finished && observed.checks.is_empty());
+        assert!(state.lock().unwrap().executions.is_empty());
+        assert!(expert_requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
