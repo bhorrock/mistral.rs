@@ -230,10 +230,7 @@ impl ToolCallingMatcher {
         })
         .unwrap_or((contains_tool_call_prefix(&message_prefix), false));
         // Qwen emits parallel calls as consecutive blocks; keep buffering until the model closes the turn
-        if is_complete_tool
-            && (qwen_more_calls_possible(raw_prefix)
-                || parsers::minicpm5::more_calls_possible(raw_prefix))
-        {
+        if is_complete_tool && qwen_more_calls_possible(raw_prefix) {
             return Ok((true, false));
         }
         Ok((could_be_tool, is_complete_tool))
@@ -677,6 +674,41 @@ mod tests {
     }
 
     #[test]
+    fn minicpm5_keeps_raw_code_values() {
+        for code in ["print(1 < 2)", "R&D", "a<b></b></p> &amp;", "x << 2"] {
+            let message =
+                format!(r#"<function name="weather"><param name="city">{code}</param></function>"#);
+            for strict in [false, true] {
+                let (_, calls) = minicpm5_calls(&minicpm5_tools(strict), &message);
+                assert_eq!(calls, [("weather".into(), json!({"city": code}))]);
+            }
+        }
+    }
+
+    #[test]
+    fn minicpm5_markup_is_ignored_for_other_formats() {
+        let tools = minicpm5_tools(false);
+        let llama_call = r#"<function=weather>{"city": "Paris"}</function>"#;
+        for format in [
+            None,
+            Some(ToolCallFormat::Llama),
+            Some(ToolCallFormat::Qwen),
+        ] {
+            assert!(
+                parsers::build_tool_call_grammar_with_format("<function", &tools, format).is_none()
+            );
+            let matcher =
+                ToolCallingMatcher::new_with_format(ToolChoice::Auto, Some(&tools), format)
+                    .unwrap();
+            for text in ["<function", MINICPM5_CITY_CALL, llama_call] {
+                assert!(matcher.get_call(text).unwrap().is_empty(), "{text}");
+                let status = matcher.prefix_could_be_tool(text).unwrap();
+                assert_eq!(status, (false, false), "{text}");
+            }
+        }
+    }
+
+    #[test]
     fn minicpm5_never_repairs_malformed_calls() {
         let malformed = [
             r#"<function name="weather"><param name="city">Paris</function>"#,
@@ -684,7 +716,6 @@ mod tests {
             r#"<function name="weather"><param name="city">Paris</param>"#,
             r#"<function name="weather"><param name="city">Paris</param><param name="city">Rome</param></function>"#,
             r#"<function name="weather"><param name="city"><![CDATA[Paris</param></function>"#,
-            r#"<function name="weather"><param name="city">R&D</param></function>"#,
             r#"<function name="weather"><param>Paris</param></function>"#,
             r#"<function name="weather"><arguments><param name="city">Paris</param></arguments></function>"#,
             r#"<function name="weather"><paramname="city">Paris</param></function>"#,

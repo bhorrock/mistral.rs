@@ -13,6 +13,7 @@ pub(super) const OPEN: &str = "<function name=\"";
 const CLOSE: &str = "</function>";
 const PARAM: &str = "<param name=\"";
 const PARAM_CLOSE: &str = "</param>";
+const CDATA_OPEN: &str = "<![CDATA[";
 /// Width of the llguidance rule parameter that records which arguments were written.
 const MAX_ANY_ORDER_ARGS: usize = 64;
 
@@ -64,10 +65,6 @@ fn is_container(schema: &Value) -> bool {
     )
 }
 
-fn is_json_container(text: &str) -> bool {
-    serde_json::from_str::<Value>(text).is_ok_and(|value| value.is_array() || value.is_object())
-}
-
 fn function(text: &str) -> Option<(Value, &str)> {
     let (name, mut rest) = attribute(text.strip_prefix(OPEN)?)?;
     let mut args = Map::new();
@@ -77,13 +74,13 @@ fn function(text: &str) -> Option<(Value, &str)> {
             return Some((json!({"name": name, "arguments": args}), after));
         }
         let (key, value) = attribute(rest.strip_prefix(PARAM)?)?;
-        let (value, after) = if let Some(cdata) = value.strip_prefix("<![CDATA[") {
+        let (value, after) = if let Some(cdata) = value.strip_prefix(CDATA_OPEN) {
             let (value, next) = cdata.split_once("]]>")?;
             (value, next.strip_prefix(PARAM_CLOSE)?)
         } else {
             let (value, next) = value.split_once(PARAM_CLOSE)?;
-            // JSON lists and objects may hold these characters inside their quoted strings.
-            if value.contains(['<', '&']) && !is_json_container(value) {
+            // Raw code may hold `<`, but one of our own tags means that a closing tag is missing.
+            if [PARAM, OPEN, CLOSE].iter().any(|tag| value.contains(tag)) {
                 return None;
             }
             (value, next)
@@ -146,6 +143,26 @@ fn args_rule(name: &str, required: &[String], optional: &[String]) -> String {
         ));
     }
     rule
+}
+
+/// Any `<` that does not start one of `reserved`, spelled out because the lexer cannot backtrack.
+fn raw_lt_rule(reserved: &[&str]) -> String {
+    let escape = |ch: char| match ch {
+        '/' | '[' => format!("\\{ch}"),
+        _ => ch.to_string(),
+    };
+    let first = reserved
+        .iter()
+        .filter_map(|tag| tag.chars().nth(1))
+        .map(escape)
+        .collect::<String>();
+    let mut alternatives = vec![format!(r#""<" /[^{first}]/"#)];
+    for tag in reserved {
+        for (idx, next) in tag.char_indices().skip(2) {
+            alternatives.push(format!(r#""{}" /[^{}]/"#, &tag[..idx], escape(next)));
+        }
+    }
+    alternatives.join(" | ")
 }
 
 fn grammar(tools: &[Tool], prefix_mode: u8) -> TopLevelGrammar {
@@ -224,13 +241,17 @@ minicpm5_call: {}
 generic_call: NAME "\">" generic_param* WS? "</function>"
 generic_param: WS? "<param" " name=\"" NAME "\">" value? "</param>"
 NAME: /[a-zA-Z0-9_.-]+/
-value: TEXT | CDATA
-TEXT: /[^<&]+/
+value: CDATA | (TEXT | raw_lt_first) (TEXT | raw_lt)*
+raw_lt_first: {}
+raw_lt: {}
+TEXT: /[^<]+/
 CDATA: /<!\[CDATA\[(?:[^\]]|\]>|\]+[^\]>])*\]*\]\]>/
 WS: /[ \t\r\n]+/
 "#,
         branches.join(" | "),
-        rules.join("\n")
+        rules.join("\n"),
+        raw_lt_rule(&[PARAM_CLOSE, CDATA_OPEN]),
+        raw_lt_rule(&[PARAM_CLOSE]),
     );
     values.finish(lark)
 }
@@ -387,6 +408,26 @@ mod tests {
     }
 
     #[test]
+    fn grammar_allows_raw_code_values() {
+        for strict in [false, true] {
+            let tool = tool_with(json!({"code": {"type": "string"}}), json!([]), strict);
+            for code in [
+                "if 1 < 2 and True:\n    print('a & b')",
+                "x << 2",
+                "a<b></b></p></pre> &amp;",
+                "<!DOCTYPE html><!-- c -->",
+                "<![if x]> <![CDATA[ y ]]>",
+            ] {
+                let call = format!(
+                    r#"<function name="drive"><param name="code">{code}</param></function>"#
+                );
+                assert!(accepts(&tool, &call), "{strict} {code}");
+                assert_eq!(extract(&call).unwrap().0[0]["arguments"]["code"], code);
+            }
+        }
+    }
+
+    #[test]
     fn strict_grammar_guides_lists_and_objects() {
         let coordinate = json!({"type": "number", "minimum": -1, "maximum": 1});
         let properties = json!({
@@ -410,7 +451,8 @@ mod tests {
             assert!(accepts(&strict, &text), "{value}");
             let (calls, _) = extract(&text).unwrap();
             let raw = calls[0]["arguments"][name].as_str().unwrap();
-            assert!(is_json_container(raw), "{raw}");
+            let parsed = serde_json::from_str::<Value>(raw).unwrap();
+            assert!(parsed.is_array() || parsed.is_object(), "{raw}");
         }
         for (name, value) in [
             ("sensors", "['light']"),

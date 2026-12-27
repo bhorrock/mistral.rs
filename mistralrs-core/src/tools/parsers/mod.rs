@@ -113,7 +113,8 @@ pub trait ToolFormatParser: Send + Sync {
 /// Static registry of all supported tool-call format parsers, tried in order.
 ///
 /// **Order matters**: Gemma 4 must come before Qwen because `<|tool_call>`
-/// contains `<tool_call>` as a substring.
+/// contains `<tool_call>` as a substring. MiniCPM5 is absent because a bare
+/// `<function` also starts other models' calls.
 static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
     std::sync::LazyLock::new(|| {
         vec![
@@ -123,7 +124,6 @@ static PARSERS: std::sync::LazyLock<Vec<Box<dyn ToolFormatParser>>> =
             Box::new(liquid::LiquidParser),
             Box::new(llama::LlamaParser),
             Box::new(flint::FlintParser),
-            Box::new(minicpm5::MiniCpm5Parser),
             Box::new(qwen::QwenParser),
             Box::new(hunyuan::HunyuanParser),
             Box::new(mistral_nemo::MistralNemoParser),
@@ -146,12 +146,6 @@ pub fn build_tool_call_grammar(text: &str, tools: &[Tool]) -> Option<TopLevelGra
             // DeepSeek: wait until the JSON fence is present so we don't
             // activate grammar before the function name is complete.
             if parser.format() == ToolCallFormat::DeepSeek && !text.contains("```json\n") {
-                return None;
-            }
-            if parser.format() == ToolCallFormat::MiniCpm5
-                && !text.ends_with(minicpm5::OPEN)
-                && !text.ends_with(minicpm5::PREFIX)
-            {
                 return None;
             }
             return Some(parser.tool_call_grammar(tools, text));
@@ -183,6 +177,9 @@ pub fn build_required_tool_call_grammar(
 ) -> TopLevelGrammar {
     if format == Some(ToolCallFormat::Harmony) {
         return harmony::required_tool_call_grammar(tools, false);
+    }
+    if format == Some(ToolCallFormat::MiniCpm5) {
+        return minicpm5::MiniCpm5Parser.required_tool_call_grammar(tools);
     }
 
     if let Some(format) = format {
@@ -255,9 +252,6 @@ pub fn extract_model_specific_message(message: &str) -> Result<Option<(String, S
 
 fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
     match format {
-        ToolCallFormat::MiniCpm5 => {
-            minicpm5::extract(message).map_or_else(|| message.to_string(), |(_, content)| content)
-        }
         ToolCallFormat::Qwen | ToolCallFormat::Flint => {
             strip_delimited_segments(message, "<tool_call>", "</tool_call>")
         }
@@ -275,7 +269,7 @@ fn strip_tool_call_segments(message: &str, format: ToolCallFormat) -> String {
             strip_delimited_segments(message, "<atem:function_calls>", "</atem:function_calls>")
         }
         ToolCallFormat::Inkling => inkling::strip_tool_calls(message),
-        ToolCallFormat::Harmony => message.to_string(),
+        ToolCallFormat::Harmony | ToolCallFormat::MiniCpm5 => message.to_string(),
     }
 }
 
