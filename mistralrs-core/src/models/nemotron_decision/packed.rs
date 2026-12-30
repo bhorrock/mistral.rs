@@ -136,7 +136,9 @@ mod external_conformance {
     fn metal_transformers_logits() -> Result<()> {
         check_logits(Device::new_metal(0)?)
     }
-    fn check_logits(device: Device) -> Result<()> {
+    fn fixture(
+        device: Device,
+    ) -> Result<(mistral::Model, std::collections::HashMap<String, Tensor>)> {
         let data = load_buffer(FIXTURE, &Device::Cpu)?;
         let cfg = mistral::Config {
             hidden_act: Activation::Silu,
@@ -163,6 +165,11 @@ mod external_conformance {
             rope_pairing: None,
         };
         let model = mistral::Model::new(&cfg, vb, true, metadata, AttentionImplementation::Eager)?;
+        Ok((model, data))
+    }
+
+    fn check_logits(device: Device) -> Result<()> {
+        let (model, data) = fixture(device)?;
         for packed in [false, true, false] {
             let mut read = Read {
                 ids: (0..LENGTH).collect(),
@@ -190,5 +197,52 @@ mod external_conformance {
             )?;
         }
         Ok(())
+    }
+
+    fn check_batch(device: Device) -> anyhow::Result<()> {
+        use crate::{
+            external_conformance::decision::Case, models::batch_invariance::check_decisions,
+        };
+        let (model, _) = fixture(device)?;
+        let state = (0..u32::try_from(STATE)?).collect::<Vec<_>>();
+        check_decisions(
+            |cases| {
+                let sources = cases.iter().map(|case| case.question()).collect::<Vec<_>>();
+                let questions = cases
+                    .iter()
+                    .zip(&sources)
+                    .map(|(case, source)| Question {
+                        name: "fixture",
+                        source,
+                        temperature: 1.,
+                        candidates: vec![],
+                        ids: match case {
+                            Case::Predicate => vec![4, 5, 6],
+                            Case::Choice => vec![7, 8, 9, 10],
+                            Case::Score => vec![11, 12, 13, 14, 15],
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                // A singleton must use the same isolated-state mask as a packed group.
+                let read = Read::new(&state, &questions, true)?;
+                let logits = model.decision_logits(
+                    &read.ids,
+                    &read.positions,
+                    &read.marks,
+                    |q, k, v, p| read.attention(q, k, v, p),
+                )?;
+                Ok(logits.to_device(&Device::Cpu)?.to_vec2::<f32>()?)
+            },
+            |a, b| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= TOLERANCE),
+        )
+    }
+    #[test]
+    fn packed_batch_invariance() -> anyhow::Result<()> {
+        check_batch(Device::Cpu)
+    }
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_packed_batch_invariance() -> anyhow::Result<()> {
+        check_batch(Device::new_metal(0)?)
     }
 }

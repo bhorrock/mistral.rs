@@ -3,6 +3,8 @@ use crate::pipeline::{
 };
 use candle_core::{Device, Result, Tensor};
 
+const ORDERS: [[usize; 3]; 4] = [[0, 1, 2], [2, 0, 1], [0, 2, 0], [0, 1, 0]];
+
 fn run(model: &dyn NormalModel, rows: &[&[u32]], prompt_len: usize) -> Result<Tensor> {
     let batch = rows.len();
     let input = Tensor::new(rows.to_vec(), model.device())?;
@@ -36,7 +38,7 @@ pub(super) fn check<M: NormalModel>(
         .map(|row| run(&fresh()?, &[*row], prompt_len)?.squeeze(0))
         .collect::<Result<Vec<_>>>()?;
 
-    for order in [[0, 1, 2], [2, 0, 1], [0, 2, 0], [0, 1, 0]] {
+    for order in ORDERS {
         let batch = order.map(|i| rows[i]);
         let actual = run(&fresh()?, &batch, prompt_len)?;
         let expected = Tensor::stack(&order.map(|i| &singles[i]), 0)?;
@@ -91,6 +93,36 @@ pub(super) fn check_padded<M: NormalModel>(
             tolerance,
             &format!("padded row {i}, pad {pad}"),
         )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_decisions<T: std::fmt::Debug>(
+    run: impl Fn(&[crate::external_conformance::decision::Case]) -> anyhow::Result<Vec<T>>,
+    equivalent: impl Fn(&T, &T) -> bool,
+) -> anyhow::Result<()> {
+    use crate::external_conformance::decision::CASES;
+    let mut singles = Vec::new();
+    for case in CASES {
+        let mut one = run(&[case])?;
+        assert_eq!(one.len(), 1);
+        singles.push(one.remove(0));
+    }
+    assert!(
+        !equivalent(&singles[0], &singles[1]),
+        "test inputs must produce distinct answers"
+    );
+    for order in ORDERS {
+        let batch = run(&order.map(|i| CASES[i]))?;
+        assert_eq!(batch.len(), order.len());
+        for (row, index) in order.into_iter().enumerate() {
+            assert!(
+                equivalent(&batch[row], &singles[index]),
+                "order {order:?}, row {row}: {:?} vs {:?}",
+                batch[row],
+                singles[index]
+            );
+        }
     }
     Ok(())
 }
