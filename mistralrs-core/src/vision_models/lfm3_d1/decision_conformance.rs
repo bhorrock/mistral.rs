@@ -87,3 +87,65 @@ fn calibrated_answers() -> Result<()> {
 fn metal_calibrated_answers() -> Result<()> {
     check(&Device::new_metal(0)?)
 }
+
+mod backend_equivalence {
+    use super::super::{attention_mask, prompt::DecisionPlan};
+    use crate::attention::{
+        backend_equivalence::packed::{check, Layout, BLOCKS, STATE},
+        AttentionMask, Sdpa,
+    };
+    use candle_core::{DType, Device, Result, Tensor};
+    const CHUNK: usize = 16;
+
+    fn set_attention(device: &Device, dtype: DType) -> Result<()> {
+        let mut question_ids = vec![-1; STATE];
+        for (index, length) in BLOCKS.into_iter().enumerate() {
+            question_ids.extend(std::iter::repeat_n(
+                i32::try_from(index + 1).unwrap(),
+                length,
+            ));
+        }
+        let n = question_ids.len();
+        let plan = DecisionPlan {
+            ids: vec![0; n],
+            state_len: STATE,
+            question_ids,
+            slot_positions: vec![],
+            questions: vec![],
+            state_text: String::new(),
+            state_json: None,
+            state_offsets: vec![],
+            box_edges: String::new(),
+        };
+        check(
+            device,
+            dtype,
+            Layout::StateReadsQuestions,
+            |q, k, v, params| {
+                let mut chunks = Vec::new();
+                for start in (0..n).step_by(CHUNK) {
+                    let width = CHUNK.min(n - start);
+                    let mask = attention_mask(&plan, start, width, dtype, device)?;
+                    chunks.push(Sdpa.run_attention(
+                        &q.narrow(2, start, width)?,
+                        k,
+                        v,
+                        &AttentionMask::Custom(mask),
+                        None,
+                        params,
+                    )?);
+                }
+                Tensor::cat(&chunks, 2)
+            },
+        )
+    }
+    #[test]
+    fn chunked_set_mask() -> Result<()> {
+        set_attention(&Device::Cpu, DType::F32)
+    }
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_chunked_set_mask() -> Result<()> {
+        set_attention(&Device::new_metal(0)?, DType::F16)
+    }
+}
