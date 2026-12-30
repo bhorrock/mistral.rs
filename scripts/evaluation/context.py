@@ -17,10 +17,12 @@ LIMIT_PATTERNS = (
 )
 
 
-def retrieval(target, position, words, seed):
-    rng = random.Random(f"{seed}/{target}")
+def retrieval(target, position, words, seed, *, anchor=None, evidence_position=None):
+    # Anchor both the random word stream and color pair while changing length or placement.
+    rng = random.Random(f"{seed}/{target if anchor is None else anchor}")
     answer = COLORS[
-        (rng.randrange(len(COLORS)) + POSITIONS.index(position)) % len(COLORS)
+        (rng.randrange(len(COLORS)) + POSITIONS.index(evidence_position or position))
+        % len(COLORS)
     ]
     distractor = COLORS[(COLORS.index(answer) + 1) % len(COLORS)]
     filler = rng.choices(WORDS, k=max(0, words - CALIBRATION_WORDS)) + ["river"] * min(

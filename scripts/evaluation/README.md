@@ -73,3 +73,21 @@ Example JSONL line
 settings.json captures sweep arguments and the checkout revision. Each precision writes observations.jsonl, results.json and report.md. Managed servers also write server.log. Treat these files as sensitive if using private data. The JSON includes per-layout accuracy, counts, Wilson 95% intervals for binary correctness, Brier scores and ordinal mean absolute error. Intervals assume independent observations and are descriptive on related synthetic cases. Choice Brier sums squared errors over options. A noul probability of 0.5 counts as true.
 
 Quality deltas are candidate minus reference. Serving ratios are candidate divided by reference. Memory is sampled during evaluation, excluding model load. RSS is process resident memory, not Metal allocation size. CUDA process memory is included when nvidia-smi exposes it. Unified memory and short peaks may not be visible in these measurements. Use a device profiler for peak allocation claims.
+
+## Locate a Nemotron retrieval boundary
+
+Run the Python probe from the repository root. It uses the existing FP16 server binary, the local Nemotron BF16 snapshot and a fixed 32,768-token server limit. No Rust rebuild is required for the Python changes. Check that the snapshot matches revision `cb83b363e8cbef0b2345a5f656eee0c5fc820146`.
+
+```bash
+python3 -m scripts.evaluation.boundary \
+  --original ../decision-nem-context-32k/none/results.json \
+  --output ../decision-boundary-middle
+```
+
+The default CUDA run uses the original 32K middle case's random stream, red Orion, blue Vega and the same option order. At shorter lengths it truncates the random filler prefix, retains the eight-word calibration suffix and positions the evidence halfway through the filler. At 16,384 and 16,385 tokens, the two inputs differ by one filler word after the evidence. A short request estimates template overhead. Every measured request must match the server's rendered token count. Use `--position begin` or `--position end` to move only the fact and distractor. The separate `--pair` option selects which original position supplies the color pair. Use a different output directory per control or seed.
+
+With `--original` the runner imports one 32K observation after checking its ordered request hash, token count, labels, checkpoint metadata, backend and server build. A completed run with an incorrect prediction is valid evidence. Omit this flag to measure 32K again, including when changing the seed or position. For Metal use `--backend metal`. To use an existing FP16 server with no ISQ, supply `--url http://127.0.0.1:1234`.
+
+The probes sample lengths 16,384, 16,385, 24,576 and 32,768. The default boundary is a crossing of the correct option's probability below 0.5. This diagnostic threshold is distinct from top-one correctness and the model's adjusted confidence. The search bisects each observed drop or recovery to an interval no wider than 1,024 tokens. A crossing describes the tested prompt. There may be undetected reversals between samples. An empty list means no sampled crossing. Use `--targets 16383 16384 16385 20480 24576 28672 32768` for a broader initial scan, `--resolution 0` for explicit probes only, or `--resolution 1` to refine sampled transitions to adjacent lengths.
+
+Rerun with the same output directory and a smaller resolution to refine without repeating completed probes. Each completed request is flushed to observations.jsonl. Keep settings.json and server.json with this file. The final boundary.json contains the sampled intervals. Four-way entropy near two bits and a small winning margin indicate weak discrimination even for a correct prediction. Compare multiple seeds and evidence placements before attributing a change to a model component.
