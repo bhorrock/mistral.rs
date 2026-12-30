@@ -63,6 +63,14 @@ def probe(client, args, observe):
     return read
 
 
+def transitions(rows, passes):
+    return [
+        {"left": a, "right": b, "direction": "drop" if passes(rows[a]) else "recovery"}
+        for a, b in itertools.pairwise(sorted(rows))
+        if passes(rows[a]) != passes(rows[b])
+    ]
+
+
 def search(read, rows, targets, threshold, resolution):
     def run(n):
         if n not in rows:
@@ -72,32 +80,18 @@ def search(read, rows, targets, threshold, resolution):
         run(n)
 
     def crossings():
-        lengths = sorted(rows)
-        return [
-            (a, b)
-            for a, b in itertools.pairwise(lengths)
-            if (rows[a]["expected_probability"] >= threshold)
-            != (rows[b]["expected_probability"] >= threshold)
-        ]
+        return transitions(rows, lambda row: row["expected_probability"] >= threshold)
 
     if resolution:
         while True:
-            interval = next(
-                ((a, b) for a, b in crossings() if b - a > resolution), None
-            )
-            if interval is None:
+            for interval in crossings():
+                a, b = interval["left"], interval["right"]
+                if b - a > resolution:
+                    run((a + b) // 2)
+                    break
+            else:
                 break
-            run(sum(interval) // 2)
-    return [
-        {
-            "left": a,
-            "right": b,
-            "direction": "drop"
-            if rows[a]["expected_probability"] >= threshold
-            else "recovery",
-        }
-        for a, b in crossings()
-    ]
+    return crossings()
 
 
 def validate_cached(args, row):
@@ -200,6 +194,7 @@ def main(args):
         "settings": config,
         "threshold": args.threshold,
         "intervals": intervals,
+        "choice_intervals": transitions(rows, lambda row: row["correct"]),
         "lengths": sorted(rows),
     }
     write_json(args.output / "boundary.json", summary)

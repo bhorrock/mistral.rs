@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from scripts.bench_nvfp4_serving import DEFAULT_SEED
 
-from .boundary import ANCHOR, ORIGINAL, describe, probe, search
+from .boundary import ANCHOR, ORIGINAL, describe, probe, search, transitions
 from .context import POSITIONS, retrieval
 
 
@@ -61,6 +61,16 @@ class Boundary(unittest.TestCase):
             [(10, "drop"), (15, "recovery")],
         )
         self.assertEqual(search(read, {}, [8, 18], 0.5, 0), [])
+
+    def test_weak_recovery(self):
+        rows = {
+            10: {"expected_probability": 0.99, "correct": True},
+            11: {"expected_probability": 0.2, "correct": False},
+            12: {"expected_probability": 0.42, "correct": True},
+        }
+        self.assertEqual(len(search(None, rows, [], 0.5, 0)), 1)
+        choices = transitions(rows, lambda row: row["correct"])
+        self.assertEqual([c["direction"] for c in choices], ["drop", "recovery"])
 
     def test_entropy(self):
         answer = {
