@@ -3,6 +3,8 @@ use crate::decision::{DecisionAnswer, DecisionQuestion};
 use anyhow::{ensure, Result};
 
 impl Question<'_> {
+    // Candidate indices are bounded by the checkpoint label table.
+    #[allow(clippy::cast_precision_loss)]
     pub(super) fn answer(&self, logits: &[f32]) -> Result<DecisionAnswer> {
         let mut p = self
             .candidates

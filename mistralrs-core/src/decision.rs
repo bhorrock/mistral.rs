@@ -5,7 +5,7 @@ use mistralrs_audio::AudioInput;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::VideoInput;
+use crate::{paged_attention::ModelConfigLike, VideoInput};
 
 const MAX_BOX_COUNT: usize = 64;
 const GRID_STEP_RELATIVE_TOLERANCE: f64 = 1e-9;
@@ -321,7 +321,6 @@ pub struct DecisionResponse {
     pub usage: DecisionUsage,
 }
 
-use crate::paged_attention::ModelConfigLike;
 pub(crate) struct DecisionModelConfig<T>(pub T);
 
 impl<T: std::ops::Deref> ModelConfigLike for DecisionModelConfig<T>

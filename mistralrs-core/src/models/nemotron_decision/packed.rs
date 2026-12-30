@@ -11,22 +11,23 @@ pub(super) struct Read {
 }
 
 impl Read {
-    pub fn new(state: &[u32], questions: &[Question<'_>], packed: bool) -> Self {
+    pub fn new(state: &[u32], questions: &[Question<'_>], packed: bool) -> anyhow::Result<Self> {
         let mut ids = state.to_vec();
-        let mut positions = (0..state.len() as u32).collect::<Vec<_>>();
+        let prefix = u32::try_from(state.len())?;
+        let mut positions = (0..prefix).collect::<Vec<_>>();
         let mut marks = Vec::new();
         for question in questions {
             ids.extend_from_slice(&question.ids);
-            positions.extend(state.len() as u32..(state.len() + question.ids.len()) as u32);
-            marks.push(ids.len() as u32 - 1);
+            positions.extend(prefix..u32::try_from(state.len() + question.ids.len())?);
+            marks.push(u32::try_from(ids.len())? - 1);
         }
-        Self {
+        Ok(Self {
             ids,
             positions,
             marks,
             state: state.len(),
             packed,
-        }
+        })
     }
 
     pub fn attention(
@@ -59,6 +60,7 @@ impl Read {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::cast_precision_loss)]
     use super::*;
     use crate::decision::DecisionQuestion;
     use candle_core::{DType, Device};
@@ -79,7 +81,7 @@ mod tests {
             candidates: vec![1, 2],
             temperature: 1.,
         };
-        let mut read = Read::new(&[0; 11], &[question(13), question(9)], true);
+        let mut read = Read::new(&[0; 11], &[question(13), question(9)], true).unwrap();
         assert_eq!(read.marks, [23, 32]);
         assert_eq!(&read.positions[24..], &(11..20).collect::<Vec<_>>());
         let n = read.ids.len();
@@ -190,7 +192,7 @@ mod external_conformance {
             if packed {
                 read.marks.insert(0, SPLIT - 1);
                 for pos in &mut read.positions[SPLIT as usize..] {
-                    *pos -= SPLIT - STATE as u32;
+                    *pos -= SPLIT - u32::try_from(STATE).unwrap();
                 }
             }
             let logits =

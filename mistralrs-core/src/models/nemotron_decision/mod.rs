@@ -1,9 +1,20 @@
 mod packed;
 mod prompt;
 mod scoring;
-use std::collections::HashMap;
+use crate::{
+    decision::{DecisionModelConfig, DecisionResponse, DecisionUsage},
+    paged_attention::{ModelConfigLike, ModelConfigMetadata},
+    pipeline::{
+        DecisionForwardContext, EitherCache, IsqModel, ModelForwardContext, MultimodalModel,
+        NormalModel,
+    },
+    sequence::Sequence,
+};
 
-use anyhow::{ensure, Result};
+use candle_core::{Device, Tensor};
+use std::{any::Any, collections::HashMap, sync::Arc};
+
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -52,19 +63,6 @@ impl Config {
     }
 }
 
-use crate::{
-    decision::{DecisionModelConfig, DecisionResponse, DecisionUsage},
-    paged_attention::{ModelConfigLike, ModelConfigMetadata},
-    pipeline::{
-        DecisionForwardContext, EitherCache, IsqModel, ModelForwardContext, MultimodalModel,
-        NormalModel,
-    },
-    sequence::Sequence,
-};
-use anyhow::Context;
-use candle_core::{Device, Tensor};
-use std::{any::Any, sync::Arc};
-
 pub(crate) struct Model {
     pub backbone: super::mistral::Model,
     pub config: Config,
@@ -108,7 +106,7 @@ impl MultimodalModel for Model {
                 length <= self.max_seq_len() && candidates <= self.config.decision.max_candidates_per_read,
                 "Decision read exceeds checkpoint or context limits. Reduce set_size or input length"
             );
-            let read = packed::Read::new(&state, group, size > 1);
+            let read = packed::Read::new(&state, group, size > 1)?;
             let logits = self.backbone.decision_logits(
                 &read.ids,
                 &read.positions,
