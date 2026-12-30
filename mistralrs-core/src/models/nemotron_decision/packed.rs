@@ -154,8 +154,15 @@ mod external_conformance {
 
     #[test]
     fn transformers_logits() -> Result<()> {
-        let device = Device::Cpu;
-        let data = load_buffer(FIXTURE, &device)?;
+        check_logits(Device::Cpu)
+    }
+    #[cfg(feature = "metal")]
+    #[test]
+    fn metal_transformers_logits() -> Result<()> {
+        check_logits(Device::new_metal(0)?)
+    }
+    fn check_logits(device: Device) -> Result<()> {
+        let data = load_buffer(FIXTURE, &Device::Cpu)?;
         let cfg = mistral::Config {
             hidden_act: Activation::Silu,
             vocab_size: 16,
@@ -200,8 +207,12 @@ mod external_conformance {
                     read.attention(q, k, v, p)
                 })?;
             let expected = &data[if packed { "packed" } else { "single" }];
-            let error = (logits - expected)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(error < TOLERANCE, "logit error {error}");
+            crate::external_conformance::compare(
+                &logits,
+                expected,
+                if packed { "packed" } else { "single" },
+                TOLERANCE,
+            )?;
         }
         Ok(())
     }

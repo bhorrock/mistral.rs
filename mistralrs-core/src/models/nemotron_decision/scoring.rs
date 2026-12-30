@@ -57,28 +57,29 @@ impl Question<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+mod decision_conformance {
     use super::*;
+    use crate::external_conformance::decision::{Confidence, CASES, TEMPERATURE};
+    const DISTRACTOR: f32 = 999.;
     #[test]
-    fn score_uses_candidate_mass_and_distance() {
-        let source = DecisionQuestion::Score {
-            instructions: "rate".into(),
-            criteria: vec!["low".into(), "high".into()],
-        };
-        let q = Question {
-            name: "rating",
-            source: &source,
-            ids: vec![],
-            candidates: vec![2, 0],
-            temperature: 2.,
-        };
-        let DecisionAnswer::Score {
-            score, confidence, ..
-        } = q.answer(&[2. * 3_f32.ln(), 999., 0.]).unwrap()
-        else {
-            panic!()
-        };
-        assert!((score - 0.75).abs() < 1e-6);
-        assert!((confidence - 0.5).abs() < 1e-6);
+    fn candidate_only_answers() -> Result<()> {
+        for case in CASES {
+            let source = case.question();
+            let weights = case.logits();
+            let candidates = vec![3, 0, 2][..weights.len()].to_vec();
+            let mut logits = [DISTRACTOR; 4];
+            for (&id, value) in candidates.iter().zip(weights) {
+                logits[id as usize] = value;
+            }
+            let q = Question {
+                name: "test",
+                source: &source,
+                ids: vec![],
+                candidates,
+                temperature: TEMPERATURE.into(),
+            };
+            case.check(&q.answer(&logits)?, Confidence::Adjusted);
+        }
+        Ok(())
     }
 }

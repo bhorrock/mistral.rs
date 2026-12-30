@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+from generate_nemotron_fixture import main as nemotron
+
 import torch
 from safetensors.torch import save_file
 from transformers import LlamaConfig, LlamaForCausalLM
@@ -61,3 +63,4 @@ if __name__ == "__main__":
     with torch.inference_mode():
         llama()
         attention()
+        nemotron()
