@@ -9,7 +9,7 @@
     "cargo": "cargo 1.101.0 (6b5fa4792 2026-12-16) (Homebrew)"
   },
   "before": "a6a69b017e22c09d8144e03e7f8f31326a058ea2",
-  "fixed": "b9bae8490f1e2c7f965482afb2d44a8dce39fc7f",
+  "fixed": "e1e87b0db03b768e27e0cb748a57f9771409c073",
   "passed": [
     "afq::ops::metal_tests::test_afq_eight",
     "afq::ops::metal_tests::test_afq_four",
@@ -102,6 +102,13 @@
     "models::flint::tests::batch_invariance_under_right_padding",
     "models::flint::tests::metal_batch_invariance_across_prefill_and_decode",
     "models::flint::tests::metal_batch_invariance_under_right_padding",
+    "models::nemotron_decision::packed::backend_equivalence::dense_reference",
+    "models::nemotron_decision::packed::backend_equivalence::metal_dense_reference",
+    "models::nemotron_decision::packed::external_conformance::metal_packed_batch_invariance",
+    "models::nemotron_decision::packed::external_conformance::metal_transformers_logits",
+    "models::nemotron_decision::packed::external_conformance::packed_batch_invariance",
+    "models::nemotron_decision::packed::external_conformance::transformers_logits",
+    "models::nemotron_decision::scoring::decision_conformance::candidate_only_answers",
     "moe::experts::backends::metal_tests::metal_sorted_afq_moe_matches_gather_pipeline",
     "paged_attention::cache_engine::tests::metal_hybrid_cache_allocates_empty_layers_in_the_selected_layout",
     "paged_attention::cache_engine::tests::metal_kv_allocation_prediction_covers_nonaligned_buffers",
@@ -173,7 +180,13 @@
     "utils::ops::tests::test_softcap_metal_f32",
     "utils::ops::tests::test_sort_and_argsort_matrix_axis1_metal",
     "utils::ops::tests::test_sort_and_argsort_vector_2048_metal",
-    "utils::ops::tests::test_sort_and_argsort_vector_metal"
+    "utils::ops::tests::test_sort_and_argsort_vector_metal",
+    "vision_models::lfm3_d1::decision_conformance::backend_equivalence::chunked_set_mask",
+    "vision_models::lfm3_d1::decision_conformance::backend_equivalence::metal_chunked_set_mask",
+    "vision_models::lfm3_d1::decision_conformance::calibrated_answers",
+    "vision_models::lfm3_d1::decision_conformance::metal_calibrated_answers",
+    "vision_models::lfm3_d1::decision_conformance::metal_slot_batch_invariance",
+    "vision_models::lfm3_d1::decision_conformance::slot_batch_invariance"
   ],
   "probes": {
     "attention::backends::sinks::tests::metal_sink_decode_reuses_per_head_logits_across_batch_rows": "keys=5, expected=-0.5, value=-0.8333334",

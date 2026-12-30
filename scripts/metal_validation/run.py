@@ -14,8 +14,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-FIXED = "b9bae8490f1e2c7f965482afb2d44a8dce39fc7f"
+FIXED = "e1e87b0db03b768e27e0cb748a57f9771409c073"
 BEFORE = "a6a69b017e22c09d8144e03e7f8f31326a058ea2"
+EXPECTED_TEST_COUNT = 176
 RUNTIME = (
     "mistralrs-core/src/attention/backends/sinks.rs",
     "mistralrs-quant/src/metal_kernels/mod.rs",
@@ -206,7 +207,7 @@ def evaluate(folder, reference):
                 problems.append(f"Duplicate tests in {stage}.log")
             tests.update(rows)
     expected = set(reference["passed"])
-    if len(expected) != 163 or not SIGNATURES.keys() <= expected:
+    if len(expected) != EXPECTED_TEST_COUNT or not SIGNATURES.keys() <= expected:
         raise ValueError("Invalid M1 Max reference manifest")
     differences = {
         name: tests.get(name, "missing")
