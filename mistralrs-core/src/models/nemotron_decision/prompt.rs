@@ -196,3 +196,35 @@ impl Config {
         Ok((state, questions))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_json_keeps_order_null_and_spaces() -> Result<()> {
+        let q: DecisionQuestion = serde_json::from_str(
+            r#"{"type":"choice","instructions":"Pick","criteria":{"z":"a,b","a":null}}"#,
+        )?;
+        let (_, entries) = options(&q)?;
+        assert_eq!(
+            entries,
+            vec![("z".into(), json!("a,b")), ("a".into(), Value::Null)]
+        );
+        assert_eq!(
+            dump(&json!({"key":["a,b",null]}))?,
+            r#"{"key": ["a,b", null]}"#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_multi_select_and_extraction() {
+        for json in [
+            r#"{"type":"choice","instructions":"Pick","criteria":{"a":null,"b":null},"multiple":true}"#,
+            r#"{"type":"text","instructions":"Extract"}"#,
+        ] {
+            assert!(options(&serde_json::from_str(json).unwrap()).is_err());
+        }
+    }
+}
