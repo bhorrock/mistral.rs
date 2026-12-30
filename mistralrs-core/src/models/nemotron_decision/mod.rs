@@ -1,3 +1,4 @@
+mod prompt;
 use std::collections::HashMap;
 
 use anyhow::{ensure, Result};
