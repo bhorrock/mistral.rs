@@ -86,3 +86,26 @@ def server(binary, weights, precision, dtype, limit, log, timeout):
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+
+def inventory(client, backend):
+    def get(path):
+        with urlopen(
+            client.base.rstrip("/") + path, timeout=client.timeout
+        ) as response:
+            return json.load(response)
+
+    host = get("/v1/system/info")
+    if backend not in {d["kind"] for d in host["devices"]}:
+        raise ValueError(f"Server did not report a {backend} device")
+    if backend != "cpu" and not host["build"][backend]:
+        raise ValueError(f"Missing server feature {backend}")
+    models = get("/v1/models")["data"]
+    limits = {m["id"]: m.get("max_model_len") for m in models}
+    if client.model not in limits:
+        raise ValueError(f"Server does not list {client.model}")
+    return {
+        "build": host["build"],
+        "devices": host["devices"],
+        "max_model_len": limits[client.model],
+    }

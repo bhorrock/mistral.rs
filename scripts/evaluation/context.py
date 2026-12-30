@@ -23,7 +23,9 @@ def retrieval(target, position, words, seed):
         (rng.randrange(len(COLORS)) + POSITIONS.index(position)) % len(COLORS)
     ]
     distractor = COLORS[(COLORS.index(answer) + 1) % len(COLORS)]
-    filler = rng.choices(WORDS, k=words)
+    filler = rng.choices(WORDS, k=max(0, words - CALIBRATION_WORDS)) + ["river"] * min(
+        words, CALIBRATION_WORDS
+    )
     split = {"begin": 0, "middle": words // 2, "end": words}[position]
     text = " ".join(
         filler[:split]
@@ -44,8 +46,9 @@ def retrieval(target, position, words, seed):
 
 
 def limits(exc):
-    if exc.code == 400:
+    with exc:
         body = exc.read().decode(errors="replace")
+    if exc.code == 400:
         for pattern in LIMIT_PATTERNS:
             match = re.search(pattern, body)
             if match:

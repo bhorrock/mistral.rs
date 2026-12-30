@@ -4,6 +4,7 @@ from statistics import fmean
 
 from scripts.bench_nvfp4_serving import write_json
 
+from .core import quality
 from .quantization import compare, violations
 
 SCHEMA = 1
@@ -17,6 +18,8 @@ def compare_runs(ref, run, error, agreement):
         raise ValueError("Incomplete or unsupported run")
     summary = compare(ref["rows"], run["rows"])
     problems = violations(summary, error, agreement)
+    if ref.get("problems") or run.get("problems"):
+        problems.append("One or both runs require review")
     if ref["context"] or run["context"]:
 
         def reads(data):
@@ -25,7 +28,42 @@ def compare_runs(ref, run, error, agreement):
         long = compare(reads(ref), reads(run))
         problems.extend(violations(long, error, agreement))
         summary.update({"context-" + k: v for k, v in long.items()})
-    return {"drift": summary, "problems": problems}
+    before = quality(ref["rows"])
+    after = quality(run["rows"])
+    delta = {
+        size: {
+            key: stat["mean"] - before[size][key]["mean"]
+            for key, stat in metrics.items()
+        }
+        for size, metrics in after.items()
+    }
+    performance = {}
+
+    def serving(data):
+        return {
+            (r["questions"], r["set_size"], r["concurrency"], r["requests"]): r
+            for r in data.get("serving", [])
+        }
+
+    base = serving(ref)
+    current = serving(run)
+    if base.keys() != current.keys():
+        raise ValueError("Different serving matrices")
+    for key, old in base.items():
+        new = current[key]
+        if new["request_hash"] != old["request_hash"] or new["tokens"] != old["tokens"]:
+            raise ValueError("Different serving prompts")
+        performance[str(key)] = {
+            k: new[k] / old[k]
+            for k in ("decisions_s", "tokens_s", "p50_s", "p95_s")
+            if old[k]
+        }
+    return {
+        "drift": summary,
+        "quality_delta": delta,
+        "serving_ratios": performance,
+        "problems": problems,
+    }
 
 
 def load(path):
@@ -89,6 +127,7 @@ def save(folder, result):
         ("Sampled memory", "memory"),
         ("Reference differences", "comparison"),
         ("Hardware", "hardware"),
+        ("Server", "server"),
     ]:
         if result.get(key):
             lines.extend(

@@ -94,6 +94,8 @@ def bench(client, case, size, workers, repeat):
     drifts = [compare([reference], [r])[str(size)]["probability_max"] for r in rows]
     return {
         "concurrency": workers,
+        "request_hash": reference["request_hash"],
+        "tokens": reference["tokens"],
         "questions": len(case.questions),
         "set_size": size,
         "requests": len(rows),

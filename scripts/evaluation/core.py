@@ -10,6 +10,7 @@ from urllib.request import Request, urlopen
 
 from scripts.bench_nvfp4_serving import digest
 
+Z_95 = 1.959963984540054
 SUM_TOLERANCE = 1e-5
 DEFAULT_TIMEOUT = 1200
 
@@ -74,6 +75,8 @@ def probability(x):
 
 def validate(question, answer):
     kind = question["type"]
+    if answer.get("type", kind) != kind:
+        raise ValueError("Wrong answer type")
     if kind == "noul":
         probability(answer["noul"])
         return
@@ -160,7 +163,20 @@ def quality(rows):
                 )
             else:
                 metrics["score_mae"].append(abs(answer["score"] - label))
-    return {
-        s: {k: {"mean": fmean(v), "n": len(v)} for k, v in m.items()}
-        for s, m in groups.items()
-    }
+    return {s: {k: estimate(k, v) for k, v in m.items()} for s, m in groups.items()}
+
+
+def estimate(metric, values):
+    estimate = fmean(values)
+    n = len(values)
+    result = {"mean": estimate, "n": n}
+    if metric.endswith("_accuracy"):
+        scale = 1 + Z_95**2 / n
+        center = (estimate + Z_95**2 / (2 * n)) / scale
+        radius = (
+            Z_95
+            * math.sqrt(estimate * (1 - estimate) / n + Z_95**2 / (4 * n * n))
+            / scale
+        )
+        result["wilson95"] = [max(0, center - radius), min(1, center + radius)]
+    return result

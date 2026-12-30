@@ -4,6 +4,7 @@ import argparse
 import json
 import re
 import subprocess
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -12,8 +13,8 @@ from scripts.bench_nvfp4_serving import append_json, utc_now, write_json
 from . import d1, nemotron
 from .context import sweep
 from .core import DEFAULT_TIMEOUT, Client, corpus, quality
-from .corpus import examples
-from .devices import hardware, server
+from .corpus import examples, regression
+from .devices import hardware, inventory, server
 from .results import SCHEMA, compare_runs, load, save
 from .serving import matrix, monitor
 
@@ -59,7 +60,9 @@ def arguments():
     run.add_argument("--model", default="default")
     run.add_argument("--isq", nargs="+", default=["none"])
     run.add_argument("--output", type=Path, required=True)
-    run.add_argument("--corpus", type=Path)
+    datasets = run.add_mutually_exclusive_group()
+    datasets.add_argument("--corpus", type=Path)
+    datasets.add_argument("--regression", action="store_true")
     run.add_argument("--limit-cases", type=positive)
     run.add_argument("--sizes", type=positive, nargs="+", default=[1, 3])
     run.add_argument("--context", type=positive, nargs="+", default=[])
@@ -76,6 +79,14 @@ def arguments():
     run.add_argument("--timeout", type=positive, default=DEFAULT_TIMEOUT)
     args = parser.parse_args()
     if args.command == "run":
+        if args.binary and (args.pid or args.model != "default"):
+            parser.error("--pid and --model are only for --url")
+        if (
+            not args.reference
+            and len(args.isq) == 1
+            and (args.min_agreement > 0 or (args.max_error < 1 and not args.questions))
+        ):
+            parser.error("Comparison thresholds require a reference or precision sweep")
         if args.binary and not args.weights:
             parser.error("--binary requires --weights")
         if args.url and len(args.isq) != 1:
@@ -170,14 +181,21 @@ def evaluate(args, precision, cases, device, reference):
         if args.binary
         else nullcontext((Client(args.url, args.model, args.timeout), args.pid))
     )
+    started = time.perf_counter()
     try:
         with (
             lifecycle as (client, pid),
             monitor(pid, args.backend) as peaks,
             (folder / "observations.jsonl").open("x") as handle,
         ):
+            result["startup_seconds"] = (
+                time.perf_counter() - started if args.binary else None
+            )
+            result["server"] = inventory(client, args.backend)
             result["memory"] = peaks
             observe(args, client, cases, result, handle)
+        if len({r["model"] for r in result["rows"] + result["context"]}) != 1:
+            raise ValueError("Model changed during evaluation")
         result["complete"] = True
         if reference:
             result["comparison"] = compare_runs(
@@ -209,11 +227,15 @@ def main(args):
         )
         print(json.dumps(diff, indent=2))
         return int(bool(diff["problems"]))
-    cases = (
-        corpus(args.corpus)
-        if args.corpus
-        else ([d1.BILLING] + examples() if args.family == "d1" else examples())
-    )[: args.limit_cases]
+    if args.corpus:
+        cases = corpus(args.corpus)
+    elif args.regression:
+        cases = regression()
+    else:
+        cases = examples()
+        if args.family == "d1":
+            cases.insert(0, d1.BILLING)
+    cases = cases[: args.limit_cases]
     device = hardware(args.backend)
     args.output.mkdir(parents=True)
     config = {

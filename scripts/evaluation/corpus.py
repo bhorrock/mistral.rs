@@ -29,3 +29,37 @@ def examples():
         )
         for i, (msg, intent, cancel, urgency) in enumerate(MESSAGES)
     ]
+
+
+def regression():
+    intents = [
+        ("Please return the full payment to my card.", "refund"),
+        ("Reverse the last transaction.", "refund"),
+        ("I need a copy of the itemized invoice.", "billing"),
+        ("Explain the tax on my bill.", "billing"),
+        ("Change my display name.", "other"),
+        ("I want to update my profile picture.", "other"),
+    ]
+    timing = [
+        "No hurry.",
+        "Please handle this today.",
+        "This is an emergency. Act immediately!",
+    ]
+    plans = [
+        "Keep my subscription active.",
+        "Also cancel my subscription.",
+        "I considered cancelling but changed my mind.",
+    ]
+    cases = []
+    for index, (message, intent) in enumerate(intents):
+        for level, when in enumerate(timing):
+            for plan, action in enumerate(plans):
+                cases.append(
+                    Case(
+                        f"routing-{index}-{level}-{plan}",
+                        {"message": f"{message} {action} {when}"},
+                        REFUND.questions,
+                        {"intent": intent, "cancel": plan == 1, "urgency": level},
+                    )
+                )
+    return cases
