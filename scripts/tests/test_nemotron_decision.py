@@ -5,14 +5,11 @@ import unittest
 from urllib.error import HTTPError
 
 from examples.server.nemotron_decision import QUESTIONS, decide
-
-# Dense PyTorch FP32 reference at NVIDIA revision cb83b363e8cbef0b2345a5f656eee0c5fc820146.
-REFERENCE = {
-    1: (430, 0.99890, 0.0018, [0.5845, 0.4021, 0.0133]),
-    3: (302, 0.99848, 0.0027, [0.5392, 0.4393, 0.0215]),
-}
-PROBABILITY_TOLERANCE = 0.015
-ORDER_TOLERANCE = 0.001
+from scripts.evaluation.nemotron import (
+    ORDER_TOLERANCE,
+    PROBABILITY_TOLERANCE,
+    REFERENCE,
+)
 
 
 @unittest.skipUnless(os.environ.get("NEMOTRON_SERVER_TEST") == "1", "requires local server")
