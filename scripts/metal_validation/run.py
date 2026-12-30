@@ -4,6 +4,7 @@
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 FIXED = "b9bae8490f1e2c7f965482afb2d44a8dce39fc7f"
 BEFORE = "a6a69b017e22c09d8144e03e7f8f31326a058ea2"
+AFQ = "mistralrs-quant/src/afq/ops.rs"
+AFQ_SHA256 = "57aa97d57014a96ff52a6db700795d9e96980435ac4e0cd0bbdc6c63f0e3ca38"
 RUNTIME = (
     "mistralrs-core/src/attention/backends/sinks.rs",
     "mistralrs-quant/src/metal_kernels/mod.rs",
@@ -74,13 +77,16 @@ def platform_info():
 
 
 def snapshot(dest):
-    # Export only the pinned tree. The caller's checkout and index are never edited.
     with subprocess.Popen(
         ["git", "archive", FIXED], cwd=ROOT, stdout=subprocess.PIPE
     ) as git:
         subprocess.run(["tar", "-xf", "-", "-C", dest], stdin=git.stdout, check=True)
         if git.wait():
             raise RuntimeError("git archive failed")
+    afq = (ROOT / AFQ).read_bytes()
+    if hashlib.sha256(afq).hexdigest() != AFQ_SHA256:
+        raise RuntimeError("AFQ source does not match the pinned Metal tests")
+    (dest / AFQ).write_bytes(afq)
     originals = {}
     for name in RUNTIME:
         path = dest / name
@@ -232,6 +238,10 @@ def report(folder):
         "",
         f"Pre-fix runtime `{BEFORE}`  ",
         f"Fixed integration `{FIXED}`",
+    ]
+    if "afq_source_sha256" in result:
+        lines.append(f"AFQ source SHA-256 `{result['afq_source_sha256']}`")
+    lines += [
         "",
         "| Environment | M1 Max reference | This run |",
         "|---|---|---|",
@@ -302,6 +312,7 @@ def main():
         "platform": info,
         "fixed": FIXED,
         "before": BEFORE,
+        "afq_source_sha256": AFQ_SHA256,
         "exits": execute(folder),
     }
     (folder / "run.json").write_text(json.dumps(metadata, indent=2) + "\n")

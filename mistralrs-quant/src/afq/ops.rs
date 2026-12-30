@@ -1338,6 +1338,26 @@ mod metal_tests {
         Ok(())
     }
 
+    const REF_CHUNK_ROWS: usize = 32;
+
+    fn dequant_matmul_ref(x: &Tensor, weights: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        let rows = x.dim(0)?;
+        let mut outputs = Vec::with_capacity(rows.div_ceil(REF_CHUNK_ROWS));
+        for start in (0..rows).step_by(REF_CHUNK_ROWS) {
+            let len = REF_CHUNK_ROWS.min(rows - start);
+            let selected = weights.index_select(&ids.narrow(0, start, len)?, 0)?;
+            let output = x
+                .narrow(0, start, len)?
+                .unsqueeze(1)?
+                .matmul(&selected.transpose(1, 2)?)?
+                .squeeze(1)?;
+            // Pending Metal commands can retain the expanded weights across chunks.
+            x.device().synchronize()?;
+            outputs.push(output);
+        }
+        Tensor::cat(&outputs, 0)
+    }
+
     // Cross-check the MLX-ported sorted-MoE kernel against a dequantized
     // reference. Catches RoPE-style layout / dispatch / unalignment bugs
     // before they hit the benchmark.
@@ -1389,11 +1409,7 @@ mod metal_tests {
                 bits,
             )?;
 
-            let w_sel = w_dequant.index_select(&sorted_ids, 0)?;
-            let y_ref = x
-                .unsqueeze(1)?
-                .matmul(&w_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
+            let y_ref = dequant_matmul_ref(&x, &w_dequant, &sorted_ids)?;
             let diff = (y_new - y_ref.clone())?
                 .abs()?
                 .max_all()?
@@ -1493,16 +1509,8 @@ mod metal_tests {
                 /* act=Silu */ 0,
             )?;
 
-            let wg_sel = wg_d.index_select(&sorted_ids, 0)?;
-            let wu_sel = wu_d.index_select(&sorted_ids, 0)?;
-            let gate = x
-                .unsqueeze(1)?
-                .matmul(&wg_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
-            let up = x
-                .unsqueeze(1)?
-                .matmul(&wu_sel.transpose(1, 2)?)?
-                .squeeze(1)?;
+            let gate = dequant_matmul_ref(&x, &wg_d, &sorted_ids)?;
+            let up = dequant_matmul_ref(&x, &wu_d, &sorted_ids)?;
             let y_ref = (gate.silu()? * up)?;
             let diff = (y_new - y_ref.clone())?
                 .abs()?

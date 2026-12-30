@@ -51,6 +51,14 @@ class ComparisonTests(unittest.TestCase):
     def evaluate(self):
         return run.evaluate(self.folder, self.reference)
 
+    def test_afq_source(self):
+        metadata = json.loads((self.folder / "run.json").read_text())
+        metadata["afq_source_sha256"] = run.AFQ_SHA256
+        self.write("run.json", json.dumps(metadata))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run.report(self.folder), 0)
+        self.assertIn(run.AFQ_SHA256, (self.folder / "comparison.md").read_text())
+
     def test_match(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(run.report(self.folder), 0)
