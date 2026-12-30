@@ -105,3 +105,60 @@ class Pipeline(unittest.TestCase):
             folder = Path(tmp) / "evaluation"
             self.assertEqual(self.run_suite(folder), 1)
             self.assertFalse(load(folder / "none" / "results.json")["complete"])
+
+
+class Managed(unittest.TestCase):
+    @patch("scripts.evaluation.devices.urlopen", fake_server)
+    @patch("scripts.evaluation.core.urlopen", fake_server)
+    @patch("scripts.evaluation.devices.socket.socket")
+    @patch("scripts.evaluation.devices.subprocess.Popen")
+    def test_sweep(self, launch, sock):
+        launch.return_value.poll.return_value = None
+        launch.return_value.pid = 0
+        sock.return_value.__enter__.return_value.getsockname.return_value = (
+            "127.0.0.1",
+            1234,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "run"
+            args = [
+                "evaluation",
+                "run",
+                "--binary",
+                "server",
+                "--weights",
+                "model",
+                "--revision",
+                "fixture",
+                "--family",
+                "d1",
+                "--backend",
+                "metal",
+                "--output",
+                str(path),
+                "--questions",
+                "3",
+                "--limit-cases",
+                "1",
+                "--isq",
+                "none",
+                "q8_0",
+            ]
+            with (
+                patch.object(sys, "argv", args),
+                patch(
+                    "scripts.evaluation.__main__.hardware",
+                    return_value={"backend": "metal"},
+                ),
+                patch(
+                    "scripts.evaluation.__main__.subprocess.check_output",
+                    return_value="rev",
+                ),
+            ):
+                self.assertEqual(main(arguments()), 0)
+            self.assertNotIn("--isq", launch.call_args_list[0].args[0])
+            self.assertEqual(launch.call_args_list[1].args[0][-2:], ["--isq", "q8_0"])
+            self.assertEqual(launch.return_value.terminate.call_count, 2)
+            data = load(path / "q8_0" / "results.json")
+            self.assertEqual(data["comparison"]["drift"]["1"]["probability_max"], 0)
+            self.assertEqual(len(data["comparison"]["serving_ratios"]), 2)

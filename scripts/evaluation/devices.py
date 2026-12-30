@@ -36,31 +36,33 @@ def hardware(backend):
 
 
 @contextmanager
-def server(binary, weights, precision, dtype, limit, log, timeout):
+def server(args, precision, log):
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     cmd = [
-        str(binary.resolve()),
+        str(args.binary.resolve()),
         "serve",
         "--host",
         "127.0.0.1",
         "-p",
         str(port),
         "-m",
-        str(weights),
+        str(args.weights),
         "--dtype",
-        dtype,
+        args.dtype,
         "--max-model-len",
-        str(limit),
+        str(args.limit),
     ]
+    if args.backend == "cpu":
+        cmd.append("--cpu")
     if precision != "none":
         cmd.extend(["--isq", precision])
     base = f"http://127.0.0.1:{port}"
     with log.open("x") as handle:
         process = subprocess.Popen(cmd, stdout=handle, stderr=subprocess.STDOUT)
         try:
-            deadline = time.monotonic() + timeout
+            deadline = time.monotonic() + args.timeout
             while time.monotonic() < deadline:
                 if process.poll() is not None:
                     raise RuntimeError(
@@ -77,7 +79,7 @@ def server(binary, weights, precision, dtype, limit, log, timeout):
                 time.sleep(START_INTERVAL)
             else:
                 raise TimeoutError(f"Server startup timeout, see {log}")
-            yield Client(base, timeout=timeout), process.pid
+            yield Client(base, timeout=args.timeout), process.pid
         finally:
             if process.poll() is None:
                 process.terminate()

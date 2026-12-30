@@ -1,0 +1,75 @@
+# SystemOne evaluation
+
+Run from the repository root with Python 3.11 or newer. The harness uses only the standard library. Use a full Git checkout, the model assets, and a release build for performance measurements. Keep results outside the source tree or in target/. Each invocation requires a new output directory.
+
+## Start on Metal
+
+On Apple Silicon install Xcode and the Metal toolchain. Build the CLI and run the shared CPU and GPU tests first.
+
+```sh
+cargo build --locked --release -p mistralrs-cli --features metal
+cargo test --locked -p mistralrs-core --features metal --lib -- --test-threads=1 nemotron_decision lfm3_d1::decision_conformance
+python3 -m unittest discover -s scripts/evaluation -t .
+python3 scripts/metal_validation/test_run.py
+```
+
+Use local snapshots with the tokenizer, configuration, calibration and templates from the same revision. These example paths are relative to the repository. The revision is a declaration for comparison, not a download selector. Confirm your snapshot before running.
+
+```sh
+python3 -m scripts.evaluation run --backend metal --family nemotron \
+  --binary target/release/mistralrs --weights ../nemotron-bf16 \
+  --revision cb83b363e8cbef0b2345a5f656eee0c5fc820146 \
+  --isq none q8_0 --sizes 1 3 --context 512 4096 --limit 4096 \
+  --questions 1 3 --workers 1 2 --repeat 3 --output target/nem-metal
+
+python3 -m scripts.evaluation run --backend metal --family d1 \
+  --binary target/release/mistralrs --weights ../decision-d1 \
+  --revision 8d1a2371d74692795ed438fef5c425f2978c80f0 \
+  --isq none q8_0 --sizes 1 3 --context 512 --questions 1 3 \
+  --workers 1 2 --repeat 3 --output target/d1-metal
+```
+
+The first command uses NVIDIA Nemotron 3.5 Decision 8B BF16. The second uses LiquidAI/d1-2B. Both convert to FP16 by default. Use named ISQ formats supported on the chosen backend. For example, extend a sweep with `q6k q5k q4k`. AFQ is backend-specific. This workflow does not load the native mixed NVFP4 checkpoint.
+
+Each managed run launches a separate loopback server on a free port, waits for model discovery, and stops only the child it started. Each precision reloads the original weights. The first unquantized run provides the reference unless you pass `--reference PATH_TO_RESULTS_JSON`. Check load logs for the actual layer assignments. ISQ names record requested settings and cannot establish which layers were quantized.
+
+For a running server replace `--binary ... --weights ...` with `--url http://127.0.0.1:1234`. Give one precision, the actual dtype, context cap and revision. Use `--model ID` for a named model and `--pid PID` for local process sampling. Run on the server host for meaningful telemetry. The client checks the server's device inventory and build flags. This does not prove every operation ran on that device.
+
+## Repeat on DGX Spark
+
+Use a CUDA-enabled aarch64 Rust build environment with a working CUDA toolkit and nvidia-smi. Run these commands on the Spark.
+
+```sh
+cargo build --locked --release -p mistralrs-cli --features cuda
+cargo test --locked -p mistralrs-core --features cuda --lib -- --test-threads=1 nemotron_decision lfm3_d1::decision_conformance
+```
+
+Repeat either invocation above with `--backend cuda`, the corresponding local weights path and a new output directory. Keep the revision, dataset, seed, precision, sizes and workload identical. Copy the reference results.json to the comparison machine. For example, compare FP16 runs with illustrative thresholds.
+
+```sh
+python3 -m scripts.evaluation compare --reference target/nem-metal/none/results.json \
+  target/nem-cuda/none/results.json --max-error 0.015 --min-agreement 0.99
+```
+
+The comparison checks case IDs, ordered request hashes, labels, rendered token counts, context trials and serving matrix. It allows different devices, dtypes and ISQ formats. Change one at a time to attribute drift. Absolute probability error and agreement are reported separately for each set size. Default thresholds are descriptive (maximum error 1 and minimum agreement 0). Tighten them for regression gates. A failed check, incomplete run, retrieval error or threshold violation causes a nonzero exit. A failing server can leave partial observations. Review them and use a fresh directory for a rerun.
+
+## Workloads
+
+* The default smoke corpus shares text and JSON routing questions across models. Nemotron also checks the existing FP32 refund reference at the pinned revision, plus packed isolation. d1 checks peak confidence. The d1 shared state can see questions, so changing one can legitimately change other predictions.
+* Use `--limit-cases 2` for a quick check. Use `--regression` for 54 deterministic combinations of routing, timing and cancellation. These synthetic labels test behavior. They cannot establish real deployment accuracy.
+* Use `--corpus labelled.jsonl` for held-out data. Each line has a unique id, state, ordered questions and a label for every answer. Use booleans for noul, option keys for single choice and zero-based integer levels for score. The common suite covers text and JSON state. Media and extraction are outside its scope.
+* For long reads, increase `--limit` progressively. An example for Nemotron is `--limit 131072 --context 4096 8192 16384 32768 65536 131072`. Run one size at a time if memory is tight. Larger reads can take much longer than the default 1200 second timeout. Set `--timeout` accordingly. d1 uses its own checkpoint limit.
+* Each context case places a fact and a distractor at the beginning, middle or end. A single question avoids counting repeated state across independent reads. Calibration uses the server's rendered input token count, including template overhead. The timed row contains only the matching request. At the configured limit a one-token overflow must produce a specific HTTP 400 length error. An unrelated error fails the run.
+* `--questions 1 4 16 64 --workers 1 2 4 --repeat 5` benchmarks independent and shared reads on the first case. The runner cycles its questions with distinct IDs. Each cell warms up once and sends workers times repeat requests. It checks probability drift against the warmup. Repeats also apply to retrieval. Throughput uses elapsed wall time and reported input tokens. Latency includes HTTP and queueing.
+
+Example JSONL line
+
+```json
+{"id":"case-1","state":{"message":"Return my payment."},"questions":{"refund":{"type":"noul","instructions":"Refund requested?"},"route":{"type":"choice","instructions":"Choose a team.","criteria":{"billing":null,"support":null}},"priority":{"type":"score","instructions":"Rate urgency.","criteria":["low","high"]}},"labels":{"refund":true,"route":"billing","priority":0}}
+```
+
+## Interpreting results
+
+settings.json captures sweep arguments and the checkout revision. Each precision writes observations.jsonl, results.json and report.md. Managed servers also write server.log. Treat these files as sensitive if using private data. The JSON includes per-layout accuracy, counts, Wilson 95% intervals for binary correctness, Brier scores and ordinal mean absolute error. Intervals assume independent observations and are descriptive on related synthetic cases. Choice Brier sums squared errors over options. A noul probability of 0.5 counts as true.
+
+Quality deltas are candidate minus reference. Serving ratios are candidate divided by reference. Memory is sampled during evaluation, excluding model load. RSS is process resident memory, not Metal allocation size. CUDA process memory is included when nvidia-smi exposes it. Unified memory and short peaks may not be visible in these measurements. Use a device profiler for peak allocation claims.

@@ -120,6 +120,8 @@ def observe(args, client, cases, result, handle):
             record("rows", row)
             if args.family == "d1":
                 d1.check(row)
+            else:
+                nemotron.confidence(row)
             if (
                 not args.corpus
                 and args.family == "nemotron"
@@ -137,6 +139,8 @@ def observe(args, client, cases, result, handle):
                     result["checks"].append("Packed isolation")
     if args.family == "d1":
         result["checks"].append("Peak confidence")
+    else:
+        result["checks"].append("Adjusted confidence")
     result["quality"] = quality(result["rows"])
     for row in sweep(client, args.context, args.seed, args.limit, args.repeat):
         record("context", row)
@@ -169,15 +173,7 @@ def evaluate(args, precision, cases, device, reference):
         "problems": [],
     }
     lifecycle = (
-        server(
-            args.binary,
-            args.weights,
-            precision,
-            args.dtype,
-            args.limit,
-            folder / "server.log",
-            args.timeout,
-        )
+        server(args, precision, folder / "server.log")
         if args.binary
         else nullcontext((Client(args.url, args.model, args.timeout), args.pid))
     )

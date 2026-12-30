@@ -45,3 +45,20 @@ def isolation(client, original):
     score = client.run(case, 3)["answers"]["urgency"]["score"]
     if abs(score - original["answers"]["urgency"]["score"]) > ORDER_TOLERANCE:
         raise ValueError("Packed question isolation failed")
+
+
+def confidence(row):
+    for key, answer in row["answers"].items():
+        if "noul" in answer:
+            continue
+        p = answer["probabilities"]
+        n = len(p)
+        if "choice" in answer:
+            expected = (max(p.values()) * n - 1) / (n - 1)
+        else:
+            peak = max(range(n), key=lambda i: p[str(i)])
+            distance = sum(abs(i - peak) * p[str(i)] for i in range(n))
+            uniform = sum(abs(i - (n - 1) / 2) for i in range(n)) / n
+            expected = max(0, 1 - distance / uniform)
+        if abs(answer["confidence"] - expected) > 1e-6:
+            raise ValueError(f"Nemotron adjusted confidence mismatch for {key}")

@@ -49,4 +49,5 @@ class NemotronDecision(unittest.TestCase):
             with self.subTest(kind=question["type"]):
                 with self.assertRaises(HTTPError) as error:
                     decide({"invalid": question}, 1)
-                self.assertEqual(error.exception.code, 400)
+                with error.exception:
+                    self.assertEqual(error.exception.code, 400)
