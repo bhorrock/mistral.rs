@@ -1,4 +1,6 @@
+mod packed;
 mod prompt;
+mod scoring;
 use std::collections::HashMap;
 
 use anyhow::{ensure, Result};
@@ -19,7 +21,7 @@ pub(crate) struct DecisionConfig {
     noul_options: [String; 2],
     max_questions: usize,
     max_candidates_per_read: usize,
-    max_input_tokens: usize,
+    pub(crate) max_input_tokens: usize,
     readout_token_id: u32,
     state_end_token_id: u32,
 }
@@ -49,5 +51,102 @@ impl Config {
         Ok(config)
     }
 }
-mod packed;
-mod scoring;
+
+use crate::{
+    decision::{DecisionModelConfig, DecisionResponse, DecisionUsage},
+    paged_attention::{ModelConfigLike, ModelConfigMetadata},
+    pipeline::{
+        DecisionForwardContext, EitherCache, IsqModel, ModelForwardContext, MultimodalModel,
+        NormalModel,
+    },
+    sequence::Sequence,
+};
+use anyhow::Context;
+use candle_core::{Device, Tensor};
+use std::{any::Any, sync::Arc};
+
+pub(crate) struct Model {
+    pub backbone: super::mistral::Model,
+    pub config: Config,
+}
+impl IsqModel for Model {
+    fn residual_tensors(&self) -> Vec<(String, Tensor)> {
+        self.backbone.residual_tensors()
+    }
+}
+impl crate::speculative::SpeculativeTargetMixin for Model {}
+impl crate::block_diffusion::BlockDiffusionMixin for Model {}
+impl crate::amoe::AnyMoeBaseModelMixin for Model {}
+
+impl MultimodalModel for Model {
+    fn forward(
+        &self,
+        _: &Tensor,
+        _: Option<Tensor>,
+        _: Box<dyn Any>,
+        _: &mut ModelForwardContext<'_>,
+    ) -> candle_core::Result<Tensor> {
+        candle_core::bail!("Use a decision request for Nemotron Decision")
+    }
+    fn forward_decision(
+        &self,
+        seq: &mut Sequence,
+        ctx: DecisionForwardContext<'_>,
+    ) -> Result<DecisionResponse> {
+        let req = seq.decision.as_ref().context("Missing decision request")?;
+        let (state, questions) = self.config.prepare(req, ctx.tokenizer)?;
+        let size = req.set_size.unwrap_or(1);
+        let mut answers = indexmap::IndexMap::new();
+        let mut input_tokens = 0;
+        for group in questions.chunks(size) {
+            if seq.responder().is_closed() {
+                break;
+            }
+            let candidates: usize = group.iter().map(|q| q.candidates.len()).sum();
+            let length = state.len() + group.iter().map(|q| q.ids.len()).sum::<usize>();
+            ensure!(
+                length <= self.max_seq_len() && candidates <= self.config.decision.max_candidates_per_read,
+                "Decision read exceeds checkpoint or context limits. Reduce set_size or input length"
+            );
+            let read = packed::Read::new(&state, group, size > 1);
+            let logits = self.backbone.decision_logits(
+                &read.ids,
+                &read.positions,
+                &read.marks,
+                |q, k, v, p| read.attention(q, k, v, p),
+            )?;
+            for (question, row) in group.iter().zip(logits.to_vec2::<f32>()?) {
+                answers.insert(question.name.to_owned(), question.answer(&row)?);
+            }
+            input_tokens += length;
+        }
+        Ok(DecisionResponse {
+            answers,
+            usage: DecisionUsage {
+                input_tokens,
+                output_tokens: 0,
+            },
+        })
+    }
+    fn device(&self) -> &Device {
+        self.backbone.device()
+    }
+    fn cache(&self) -> &EitherCache {
+        self.backbone.cache()
+    }
+    fn max_seq_len(&self) -> usize {
+        self.config
+            .decision
+            .max_input_tokens
+            .min(self.backbone.max_seq_len())
+    }
+    fn config(&self) -> &ModelConfigMetadata {
+        self.backbone.config()
+    }
+    fn model_config(&self) -> Arc<dyn ModelConfigLike + Send + Sync> {
+        Arc::new(DecisionModelConfig(Arc::new(self.config().clone())))
+    }
+    fn default_model_specific_args(&self, _: &Tensor) -> Box<dyn Any> {
+        Box::new(())
+    }
+}
