@@ -149,3 +149,21 @@ mod backend_equivalence {
         set_attention(&Device::new_metal(0)?, DType::F16)
     }
 }
+
+// d1 state tokens attend to questions, so only the mapping from fixed slot logits is invariant.
+fn check_mapping(device: &Device) -> Result<()> {
+    crate::models::batch_invariance::check_decisions(
+        |cases| decode(cases, device),
+        |a, b| serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap(),
+    )
+}
+
+#[test]
+fn slot_batch_invariance() -> Result<()> {
+    check_mapping(&Device::Cpu)
+}
+#[cfg(feature = "metal")]
+#[test]
+fn metal_slot_batch_invariance() -> Result<()> {
+    check_mapping(&Device::new_metal(0)?)
+}

@@ -29,4 +29,4 @@ pub(crate) mod smollm3;
 pub(crate) mod starcoder2;
 
 #[cfg(test)]
-mod batch_invariance;
+pub(crate) mod batch_invariance;
