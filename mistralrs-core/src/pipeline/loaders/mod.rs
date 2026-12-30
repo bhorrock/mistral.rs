@@ -1947,6 +1947,8 @@ mod auto_device_map_quantization_tests {
 mod lfm3;
 mod lfm3_audio;
 mod lfm3_d1;
+mod nemotron_decision;
+use nemotron_decision::NemotronDecisionLoader;
 mod lfm3_omni;
 mod lfm3_vl;
 pub use lfm3::Lfm3Loader;
