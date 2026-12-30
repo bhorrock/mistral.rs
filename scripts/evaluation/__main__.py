@@ -9,7 +9,7 @@ from pathlib import Path
 
 from scripts.bench_nvfp4_serving import append_json, utc_now, write_json
 
-from . import nemotron
+from . import d1, nemotron
 from .context import sweep
 from .core import DEFAULT_TIMEOUT, Client, corpus, quality
 from .corpus import examples
@@ -47,7 +47,7 @@ def arguments():
         p.add_argument("--min-agreement", type=fraction, default=0.0)
         p.add_argument("--reference", type=Path, required=p is diff)
     diff.add_argument("candidate", type=Path)
-    run.add_argument("--family", required=True, choices=["nemotron"])
+    run.add_argument("--family", required=True, choices=["nemotron", "d1"])
     run.add_argument("--revision", required=True)
     run.add_argument("--backend", required=True, choices=["metal", "cuda", "cpu"])
     run.add_argument("--dtype", default="f16", choices=["f16", "bf16", "f32"])
@@ -107,6 +107,8 @@ def observe(args, client, cases, result, handle):
         for size in args.sizes:
             row = client.run(case, size)
             record("rows", row)
+            if args.family == "d1":
+                d1.check(row)
             if (
                 not args.corpus
                 and args.family == "nemotron"
@@ -122,6 +124,8 @@ def observe(args, client, cases, result, handle):
                 if size == 3:
                     nemotron.isolation(client, row)
                     result["checks"].append("Packed isolation")
+    if args.family == "d1":
+        result["checks"].append("Peak confidence")
     result["quality"] = quality(result["rows"])
     for row in sweep(client, args.context, args.seed, args.limit, args.repeat):
         record("context", row)
@@ -205,7 +209,11 @@ def main(args):
         )
         print(json.dumps(diff, indent=2))
         return int(bool(diff["problems"]))
-    cases = (corpus(args.corpus) if args.corpus else examples())[: args.limit_cases]
+    cases = (
+        corpus(args.corpus)
+        if args.corpus
+        else ([d1.BILLING] + examples() if args.family == "d1" else examples())
+    )[: args.limit_cases]
     device = hardware(args.backend)
     args.output.mkdir(parents=True)
     config = {
