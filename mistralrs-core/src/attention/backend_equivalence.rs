@@ -109,3 +109,4 @@ fn metal_grouped_attention_matches_visible_prefixes() -> Result<()> {
 fn cuda_grouped_attention_matches_visible_prefixes() -> Result<()> {
     check(&Device::new_cuda(0)?, DType::F32, F32_TOLERANCE)
 }
+pub(crate) mod packed;

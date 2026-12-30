@@ -59,15 +59,13 @@ impl Read {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::cast_precision_loss)]
+mod backend_equivalence {
     use super::*;
-    use crate::decision::DecisionQuestion;
+    use crate::{
+        attention::backend_equivalence::packed::{check, Layout, BLOCKS, STATE},
+        decision::DecisionQuestion,
+    };
     use candle_core::{DType, Device};
-
-    const WIDTH: usize = 128;
-    const GROUPS: usize = 4;
-    const TOLERANCE: f32 = 0.002;
 
     fn check_layout(device: &Device, dtype: DType) -> Result<()> {
         let source = DecisionQuestion::Noul {
@@ -81,46 +79,23 @@ mod tests {
             candidates: vec![1, 2],
             temperature: 1.,
         };
-        let mut read = Read::new(&[0; 11], &[question(13), question(9)], true).unwrap();
-        assert_eq!(read.marks, [23, 32]);
-        assert_eq!(&read.positions[24..], &(11..20).collect::<Vec<_>>());
-        let n = read.ids.len();
-        let tensor = |heads: usize, step: usize| {
-            let data = (0..n * heads * WIDTH)
-                .map(|i| ((i * step) as f32).sin())
-                .collect::<Vec<_>>();
-            Tensor::from_vec(data, (1, heads, n, WIDTH), &Device::Cpu)
-        };
-        let (q, k, v) = (tensor(GROUPS, 1)?, tensor(1, 3)?, tensor(1, 7)?);
-        let params = SdpaParams {
-            n_kv_groups: GROUPS,
-            softcap: None,
-            softmax_scale: (WIDTH as f32).sqrt().recip(),
-            sliding_window: None,
-            sinks: None,
-        };
-        let cast = |x: &Tensor| x.to_device(device)?.to_dtype(dtype);
-        let (qd, kd, vd) = (cast(&q)?, cast(&k)?, cast(&v)?);
-        for packed in [true, false] {
-            let mask = (0..n * n)
-                .map(|i| {
-                    let (row, col) = (i / n, i % n);
-                    if !packed || col < 11 || (row >= 11 && (row < 24) == (col < 24)) {
-                        0f32
-                    } else {
-                        f32::NEG_INFINITY
-                    }
-                })
-                .collect::<Vec<_>>();
-            let mask = Tensor::from_vec(mask, (1, 1, n, n), &Device::Cpu)?;
-            let expected = Sdpa.run_attention_noflash(&q, &k, &v, Some(&mask), &params, false)?;
+        let mut read = Read::new(&[0; STATE], &BLOCKS.map(question), true).unwrap();
+        let mut start = STATE;
+        for (mark, length) in read.marks.iter().zip(BLOCKS) {
+            let end = start + length;
+            assert_eq!(*mark as usize, end - 1);
+            assert_eq!(
+                &read.positions[start..end],
+                &(u32::try_from(STATE).unwrap()..u32::try_from(STATE + length).unwrap())
+                    .collect::<Vec<_>>()
+            );
+            start = end;
+        }
+        for (packed, layout) in [(true, Layout::StateOnly), (false, Layout::Full)] {
             read.packed = packed;
-            let actual = read
-                .attention(&qd, &kd, &vd, &params)?
-                .to_device(&Device::Cpu)?
-                .to_dtype(DType::F32)?;
-            let error = (expected - actual)?.abs()?.max_all()?.to_scalar::<f32>()?;
-            assert!(error < TOLERANCE, "attention error {error}");
+            check(device, dtype, layout, |q, k, v, p| {
+                read.attention(q, k, v, p)
+            })?;
         }
         Ok(())
     }

@@ -59,7 +59,7 @@ impl AttentionMask {
 }
 
 #[cfg(test)]
-mod backend_equivalence;
+pub(crate) mod backend_equivalence;
 mod backends;
 mod layer;
 
