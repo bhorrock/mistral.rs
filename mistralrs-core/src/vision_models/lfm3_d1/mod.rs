@@ -296,3 +296,6 @@ fn attention_mask(
         .collect::<Vec<_>>();
     Tensor::from_vec(values, (1, 1, width, length), device)?.to_dtype(dtype)
 }
+
+#[cfg(test)]
+mod decision_conformance;

@@ -36,7 +36,12 @@ fn compare_model(actual: &Tensor, expected: &Tensor, case: &str) -> Result<()> {
     compare(&actual.to_dtype(DType::F32)?, expected, case, tolerance)
 }
 
-fn compare(actual: &Tensor, expected: &Tensor, case: &str, tolerance: f32) -> Result<()> {
+pub(crate) fn compare(
+    actual: &Tensor,
+    expected: &Tensor,
+    case: &str,
+    tolerance: f32,
+) -> Result<()> {
     assert_eq!(actual.dims(), expected.dims(), "{case}");
     for (i, error) in (actual.to_device(&Device::Cpu)? - expected)?
         .abs()?
@@ -264,3 +269,4 @@ fn check_rejection(device: &Device) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) mod decision;
