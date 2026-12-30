@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from urllib.error import HTTPError
 
 from examples.server.nemotron_decision import QUESTIONS, decide
 
@@ -39,3 +40,16 @@ class NemotronDecision(unittest.TestCase):
         changed["cancel"] = {"type": "noul", "instructions": "Is the message a question?"}
         actual = decide(changed, len(changed))["answers"]["urgency"]["score"]
         self.assertAlmostEqual(actual, original, delta=ORDER_TOLERANCE)
+
+    def test_invalid_questions(self):
+        invalid = [
+            {"type": "text", "instructions": "Extract the account number."},
+            {**QUESTIONS["intent"], "multiple": True},
+            {**QUESTIONS["intent"], "criteria": {str(i): None for i in range(257)}},
+            {"type": "noul", "instructions": "Test <SPECIAL_100>"},
+        ]
+        for question in invalid:
+            with self.subTest(kind=question["type"]):
+                with self.assertRaises(HTTPError) as error:
+                    decide({"invalid": question}, 1)
+                self.assertEqual(error.exception.code, 400)
