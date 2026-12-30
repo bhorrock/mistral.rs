@@ -149,3 +149,7 @@ In Python:
 To load d1 from GGUF, pass the projector file with Rust's `GgufModelBuilder::with_mmproj_files` or Python's `Which.GGUF(mmproj_filename=...)`. For every question type, also set `with_tok_model_id` or `tok_model_id` to the original model or a local folder with its `config.json` and `calibration.json`. Requests work the same. See [GGUF SDK loading](/guides/models/run-gguf/#multimodal-gguf).
 
 Runnable examples: [HTTP](/examples/server/lfm3-d1/), [Python](/examples/python/lfm3-d1/), and [Rust](/examples/rust/models/lfm3-d1/).
+
+## Evaluating decision models
+
+From a source checkout, run `python3 -m scripts.evaluation run --help` for the SystemOne evaluation suite. It compares typed answers by set size, measures quantization drift, checks exact context boundaries and benchmarks concurrent requests. The guide in `scripts/evaluation/README.md` covers Metal and CUDA runs, labelled JSONL input and cross-device reports.

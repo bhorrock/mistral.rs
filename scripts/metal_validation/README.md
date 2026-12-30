@@ -40,3 +40,5 @@ A zero exit means the three original failure signatures were confirmed and every
 Keep `comparison.md` and `results.json` for comparison. The raw logs may contain local filesystem paths. To regenerate the report without compiling, use `python3 scripts/metal_validation/run.py --report PATH_TO_RUN_DIRECTORY`.
 
 Run `python3 scripts/metal_validation/test_run.py` to exercise report parsing without Metal.
+
+For full checkpoints, precision sweeps and CUDA comparisons, see the [SystemOne evaluation guide](../evaluation/README.md). The pinned Metal manifest stays independent of model downloads.
