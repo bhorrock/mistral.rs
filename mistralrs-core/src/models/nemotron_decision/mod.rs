@@ -5,8 +5,8 @@ use crate::{
     decision::{DecisionModelConfig, DecisionResponse, DecisionUsage},
     paged_attention::{ModelConfigLike, ModelConfigMetadata},
     pipeline::{
-        DecisionForwardContext, EitherCache, IsqModel, ModelForwardContext, MultimodalModel,
-        NormalModel,
+        DecisionForwardContext, EitherCache, InputsProcessorValidationError, IsqModel,
+        ModelForwardContext, MultimodalModel, NormalModel,
     },
     sequence::Sequence,
 };
@@ -92,7 +92,10 @@ impl MultimodalModel for Model {
         ctx: DecisionForwardContext<'_>,
     ) -> Result<DecisionResponse> {
         let req = seq.decision.as_ref().context("Missing decision request")?;
-        let (state, questions) = self.config.prepare(req, ctx.tokenizer)?;
+        let (state, questions) = self
+            .config
+            .prepare(req, ctx.tokenizer)
+            .map_err(|error| InputsProcessorValidationError(error.to_string()))?;
         let size = req.set_size.unwrap_or(1);
         let mut answers = indexmap::IndexMap::new();
         let mut input_tokens = 0;
@@ -102,10 +105,14 @@ impl MultimodalModel for Model {
             }
             let candidates: usize = group.iter().map(|q| q.candidates.len()).sum();
             let length = state.len() + group.iter().map(|q| q.ids.len()).sum::<usize>();
-            ensure!(
-                length <= self.max_seq_len() && candidates <= self.config.decision.max_candidates_per_read,
-                "Decision read exceeds checkpoint or context limits. Reduce set_size or input length"
-            );
+            if length > self.max_seq_len()
+                || candidates > self.config.decision.max_candidates_per_read
+            {
+                return Err(InputsProcessorValidationError(format!(
+                    "Decision read needs {length} tokens and {candidates} options. Limits are {} tokens and {} options per read. Reduce set_size or input length.",
+                    self.max_seq_len(), self.config.decision.max_candidates_per_read
+                )).into());
+            }
             let read = packed::Read::new(&state, group, size > 1)?;
             let logits = self.backbone.decision_logits(
                 &read.ids,
