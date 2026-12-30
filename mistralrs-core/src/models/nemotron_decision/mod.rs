@@ -49,4 +49,5 @@ impl Config {
         Ok(config)
     }
 }
+mod packed;
 mod scoring;
