@@ -57,9 +57,19 @@ class ComparisonTests(unittest.TestCase):
         results = json.loads((self.folder / "results.json").read_text())
         self.assertFalse(results["problems"])
         comparison = (self.folder / "comparison.md").read_text()
-        self.assertIn("Test device passed 163 tests", comparison)
+        self.assertIn(f"Test device passed {len(self.names)} tests", comparison)
         for signal in self.reference["probes"].values():
             self.assertIn(signal, comparison)
+
+    def test_decision_coverage(self):
+        for model, scoring in (
+            ("nemotron_decision", "candidate_only_answers"),
+            ("lfm3_d1", "calibrated_answers"),
+        ):
+            names = [name for name in self.names if f"::{model}::" in name]
+            for group in (scoring, "backend_equivalence", "batch_invariance"):
+                with self.subTest(model=model, group=group):
+                    self.assertTrue(any(group in name for name in names))
 
     def test_unexpected_pre_fix_pass(self):
         log = self.before.replace(f"{run.BATCH} ... FAILED", f"{run.BATCH} ... ok")
