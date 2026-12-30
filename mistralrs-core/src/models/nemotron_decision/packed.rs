@@ -108,6 +108,12 @@ mod backend_equivalence {
     fn metal_dense_reference() -> Result<()> {
         check_layout(&Device::new_metal(0)?, DType::F16)
     }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_dense_reference() -> Result<()> {
+        check_layout(&Device::new_cuda(0)?, DType::F16)
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +141,12 @@ mod external_conformance {
     #[test]
     fn metal_transformers_logits() -> Result<()> {
         check_logits(Device::new_metal(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_transformers_logits() -> Result<()> {
+        check_logits(Device::new_cuda(0)?)
     }
     fn fixture(
         device: Device,
@@ -244,5 +256,11 @@ mod external_conformance {
     #[test]
     fn metal_packed_batch_invariance() -> anyhow::Result<()> {
         check_batch(Device::new_metal(0)?)
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_packed_batch_invariance() -> anyhow::Result<()> {
+        check_batch(Device::new_cuda(0)?)
     }
 }

@@ -88,6 +88,12 @@ fn metal_calibrated_answers() -> Result<()> {
     check(&Device::new_metal(0)?)
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_calibrated_answers() -> Result<()> {
+    check(&Device::new_cuda(0)?)
+}
+
 mod backend_equivalence {
     use super::super::{attention_mask, prompt::DecisionPlan};
     use crate::attention::{
@@ -148,6 +154,12 @@ mod backend_equivalence {
     fn metal_chunked_set_mask() -> Result<()> {
         set_attention(&Device::new_metal(0)?, DType::F16)
     }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_chunked_set_mask() -> Result<()> {
+        set_attention(&Device::new_cuda(0)?, DType::F16)
+    }
 }
 
 // d1 state tokens attend to questions, so only the mapping from fixed slot logits is invariant.
@@ -166,4 +178,10 @@ fn slot_batch_invariance() -> Result<()> {
 #[test]
 fn metal_slot_batch_invariance() -> Result<()> {
     check_mapping(&Device::new_metal(0)?)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn cuda_slot_batch_invariance() -> Result<()> {
+    check_mapping(&Device::new_cuda(0)?)
 }
