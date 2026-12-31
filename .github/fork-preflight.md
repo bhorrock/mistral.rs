@@ -32,3 +32,25 @@ Spelling allows two existing CUDA tile identifiers that upstream CI may still fl
 
 Keep fork workflow changes out of upstream PRs by branching from upstream master.
 A forced sync of fork master can remove the workflow.
+
+## Local Metal tests
+
+Use a regular macOS Terminal with Python 3.10 or later, Cargo, Xcode and the Metal toolchain.
+The runner checks for a GPU and a command queue before building. Use a full fork clone
+with the test/position-controlled-retrieval branch fetched. The two suites run different
+pinned sources, independent of your checked-out branch and local changes.
+
+```sh
+python3 scripts/run_metal.py
+python3 scripts/run_metal.py --mode both
+python3 scripts/run_metal.py --suite conformance
+```
+
+- The default runs the two Metal sink decode regressions from [PR #2634](https://github.com/EricLBuehler/mistral.rs/pull/2634) at `46d242db`. The pinned tree is also available through the original fork commit `a2b1a1a2`.
+- The conformance suite runs the 176 tests in the [M1 Max manifest](https://github.com/bhorrock/mistral.rs/blob/4d4fd061/scripts/metal_validation/m1-max.json) against its fixed integration commit, `e1e87b0d`. This includes CPU, Metal and paged attention tests. It omits the deliberate pre-fix failures.
+- The default uses macOS precompiled shaders. Choose `--mode runtime` for runtime compilation or `--mode both` to test both paths sequentially.
+- Use `--repo /path/to/clone` when launching outside the clone. Use `--output "/Volumes/External/Metal tests"` to keep temporary source exports, Cargo targets, the Swift module cache and per-run logs on an external disk. The default is `target/metal-local` in the clone. Cargo may download locked dependencies on first use.
+
+Each run prints its results directory and writes `results.json` plus one log per attempted build mode.
+A passing run requires successful Cargo exits and every expected test name exactly once per mode.
+No model download, token, GitHub runner registration or automatic job trigger is required.
