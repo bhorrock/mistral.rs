@@ -1,6 +1,10 @@
 use super::{extract_model_specific_message, ToolCallFormat, ToolFormatParser, PARSERS};
 use crate::tools::{CalledFunctionParameters, ToolCallResponse, ToolCallingMatcher, ToolChoice};
 
+const MINICPM5: &[&str] = &[
+    r#"<function name="echo"><param name="v">@</param></function>"#,
+    r#"<function name="echo"><param name="v"><![CDATA[@]]></param></function>"#,
+];
 const ESCAPED: &str = r"\u00e9\ud83d\ude00";
 const DECODED: &str = "\u{e9}\u{1f600}";
 const MIXED: &str =
@@ -99,9 +103,7 @@ fn render(syntax: Syntax, template: &str, value: &str) -> String {
     }
 }
 
-#[test]
-fn preserves_unicode_arguments() {
-    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+fn unicode_values() -> Vec<String> {
     let mut values = vec![
         "ascii".to_owned(),
         MIXED.to_owned(),
@@ -113,6 +115,30 @@ fn preserves_unicode_arguments() {
             values.push(char::from_u32(base + u32::from(byte)).unwrap().to_string());
         }
     }
+    values
+}
+
+#[test]
+fn minicpm5_markup_requires_explicit_selection() {
+    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+    for template in MINICPM5 {
+        for value in unicode_values() {
+            let message = format!("{MIXED}{}", render(Syntax::Raw, template, &value));
+            assert!(
+                extract_model_specific_message(&message).unwrap().is_none(),
+                "{message}"
+            );
+            let (content, calls) = matcher.get_call_with_content(&message).unwrap();
+            assert!(calls.is_empty(), "{message}");
+            assert_eq!(content.as_deref(), Some(message.as_str()));
+        }
+    }
+}
+
+#[test]
+fn preserves_unicode_arguments() {
+    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+    let values = unicode_values();
     for parser in PARSERS.iter() {
         for &(syntax, template) in templates(parser.format()) {
             let check = |value: &str| {
