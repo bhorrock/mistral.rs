@@ -92,16 +92,20 @@ The probes sample lengths 16,384, 16,385, 24,576 and 32,768. The default boundar
 
 Rerun with the same output directory and a smaller resolution to refine without repeating completed probes. Each completed request is flushed to observations.jsonl. Keep settings.json and server.json with this file. In boundary.json, `intervals` records probability threshold crossings and `choice_intervals` records changes in correctness. Only the former drive bisection. To narrow a correctness interval independently, add its midpoint to `--targets` with `--resolution 0`. Four-way entropy near two bits and a small winning margin indicate weak discrimination even for a correct prediction. Compare multiple seeds and evidence placements before attributing a change to a model component.
 
-## Nemotron 3.5 Decision 8B on Metal, 2026-12-30
+## Nemotron 3.5 Decision 8B on Metal and CUDA, 2026-12-30
 
 The first sampled transition was between 25,216 tokens (red, P(red) = 0.993479) and 25,344 (green, P(red) = 0.194514). Both the 0.5 threshold and correctness changed across this interval. Green still won at 25,600. Red recovered at 26,624 with only 0.420045 probability, then lost at 28,672 and 32,768. Treat this as a local bracket on one prompt, not a reliable maximum context length.
 
-The [per-request measurements](nemotron-metal-middle.csv) include the ordered request hash, all four probabilities, top-two margin, adjusted confidence, entropy and elapsed seconds. One request per length, no ISQ. These times are from a development build.
+The [Metal measurements](nemotron-metal-middle.csv) include the ordered request hash, all four probabilities, top-two margin, adjusted confidence, entropy and elapsed seconds. One request per length, no ISQ. These times are from a development build.
 
 * Apple M1 Max, 64 GiB, Metal server `283a3af41c68b5defc354cc7aa0d1c9e7f922681`, FP16 weights converted from the pinned BF16 snapshot above. Server limit 32,768 throughout.
 * Middle placement, seed 20260904, anchor 32,768. Orion is red and Vega is blue. The template adds 164 tokens. Changing length also changes the amount of filler and the absolute location of the evidence.
 * At 16,384 and 16,385 tokens, P(red) was 0.991484 and 0.990539. There was no immediate collapse when the first position entered the next attention temperature band. The shared Mistral query scaling code predates the decision port (`1fdb4515`). This experiment does not isolate floating-point conversion order.
-* At 32,768 tokens both Metal and the original DGX Spark CUDA run (`7b0ba65e`) chose green. In red, blue, green, yellow order the reported CUDA probabilities were 0.206920, 0.257516, 0.269874 and 0.265690. The maximum absolute difference from Metal was below 0.0009. The intermediate lengths here were measured only on Metal.
+* At 32,768 tokens both Metal and the original DGX Spark CUDA run (`7b0ba65e`) chose green. In red, blue, green, yellow order the reported CUDA probabilities were 0.206920, 0.257516, 0.269874 and 0.265690. The maximum absolute difference from Metal was below 0.0009.
+
+The [DGX Spark CUDA results](nemotron-cuda-middle.csv) reproduce Metal's correctness at all ten lengths. P(red) dropped from 0.993551 to 0.194088 across the same 128-token interval. Both backends briefly selected red again at 26,624 despite P(red) staying below 0.5. The largest absolute difference in P(red) was 7.36 percentage points at 25,088, where both still chose red. Agreement on correctness alone would miss this difference.
+
+The CUDA CSV preserves the rounded console values from the GB10 FP16 run with no ISQ. Nine requests were measured on the release binary and the 32,768-token observation was imported from the earlier run. The console did not report the selected colors for the misses. To investigate the shared drop, replay 25,216 and 25,344 on an independent engine with the same weights, precision, rendered tokens and attention layout. Treat NVFP4 as a separate quantization comparison.
 
 To compare the same lengths on Spark, use the original CUDA run for the endpoint at 32,768 and disable adaptive sampling.
 
