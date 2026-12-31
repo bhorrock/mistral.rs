@@ -84,6 +84,9 @@ fn check_tags(format: ReasoningFormat, prompt: &str, input: &[u8], content: &str
                 parser.finalize();
                 output.drain(&mut parser, &context);
                 output.check(content, reasoning, &context);
+                parser.finalize();
+                output.drain(&mut parser, &context);
+                output.check(content, reasoning, &context);
             },
         );
     }
@@ -225,5 +228,25 @@ fn native_tags_and_literal_text() {
                 assert!(!parser.is_in_think_block(), "{context}");
             },
         );
+    }
+}
+
+#[test]
+fn termination_inside_tags_and_utf8() {
+    for &(format, open, close, header) in TAGS {
+        let input = format!("{VISIBLE}{open}{header}{HIDDEN}{close}{VISIBLE}");
+        for end in 0..=input.len() {
+            let prefix = &input.as_bytes()[..end];
+            let decoded = String::from_utf8_lossy(prefix);
+            let (visible, hidden) = match decoded.split_once(open) {
+                None => (decoded.to_string(), ""),
+                Some((before, rest)) => {
+                    let body = rest.strip_prefix(header).unwrap_or(rest);
+                    let (hidden, after) = body.split_once(close).unwrap_or((body, ""));
+                    (format!("{before}{after}"), hidden)
+                }
+            };
+            check_tags(format, "", prefix, &visible, hidden);
+        }
     }
 }

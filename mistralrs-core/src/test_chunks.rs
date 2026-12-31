@@ -14,6 +14,20 @@ pub fn for_each_chunking<T>(
             &format!("split at {split}"),
         );
     }
+    run_sizes(input, &boundaries, check);
+}
+
+#[cfg(test)]
+pub(crate) fn for_each_size<T>(
+    input: &[T],
+    is_boundary: impl Fn(usize) -> bool,
+    check: impl FnMut(&[&[T]], &str),
+) {
+    let boundaries: Vec<_> = (0..=input.len()).filter(|&i| is_boundary(i)).collect();
+    run_sizes(input, &boundaries, check);
+}
+
+fn run_sizes<T>(input: &[T], boundaries: &[usize], mut check: impl FnMut(&[&[T]], &str)) {
     for sizes in FIXED
         .iter()
         .map(std::slice::from_ref)

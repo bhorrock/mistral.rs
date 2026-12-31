@@ -8,49 +8,74 @@ use serde_json::Value;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-use crate::{anthropic, chat_completion, responses::OpenResponsesStreamer};
+use crate::{
+    anthropic, chat_completion, responses::OpenResponsesStreamer, streaming::StreamOutcomeHandle,
+    types::SharedMistralRsState,
+};
+
+mod termination;
 
 #[derive(Clone, Copy, Debug)]
 enum Api {
+    Completions,
     Chat,
     Responses,
     Messages,
 }
 
-async fn wire(api: Api, case: &Fixture) -> Vec<Vec<u8>> {
-    let (tx, rx) = mpsc::channel(case.deltas.len());
-    for (index, delta) in case.deltas.iter().enumerate() {
-        let last = index + 1 == case.deltas.len();
-        let reason = if case.calls.is_empty() {
-            "stop"
-        } else {
-            "tool_calls"
-        };
-        tx.send(Response::Chunk(ChatCompletionChunkResponse {
-            id: "chatcmpl-test".into(),
-            choices: vec![ChunkChoice {
-                index: 0,
-                delta: delta.clone(),
-                finish_reason: last.then(|| reason.into()),
-                stop_sequence: None,
-                logprobs: None,
-            }],
-            created: 0,
+fn chunk(api: Api, delta: Delta, finish: Option<&str>) -> Response {
+    use mistralrs_core::{CompletionChunkChoice, CompletionChunkResponse};
+    let finish_reason = finish.map(str::to_owned);
+    if matches!(api, Api::Completions) {
+        return Response::CompletionChunk(CompletionChunkResponse {
+            id: "cmpl-test".into(),
             model: "test".into(),
-            object: "chat.completion.chunk".into(),
+            created: 0,
+            object: "text_completion".into(),
             system_fingerprint: "local".into(),
             usage: None,
             adapter_generation: None,
-            session_id: None,
-        }))
-        .await
-        .unwrap();
+            choices: vec![CompletionChunkChoice {
+                text: delta.content.unwrap_or_default(),
+                logprobs: None,
+                index: 0,
+                finish_reason,
+            }],
+        });
     }
-    drop(tx);
-    let state = Arc::new(empty_state());
-    let response = match api {
-        Api::Chat => chat_completion::create_streamer(rx, state, None, None).into_response(),
-        Api::Messages => anthropic::create_streamer(rx, state, None, false).into_response(),
+    Response::Chunk(ChatCompletionChunkResponse {
+        id: "chatcmpl-test".into(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta,
+            finish_reason,
+            stop_sequence: None,
+            logprobs: None,
+        }],
+        created: 0,
+        model: "test".into(),
+        object: "chat.completion.chunk".into(),
+        system_fingerprint: "local".into(),
+        usage: None,
+        adapter_generation: None,
+        session_id: None,
+    })
+}
+
+fn streamer(
+    api: Api,
+    rx: mpsc::Receiver<Response>,
+    state: SharedMistralRsState,
+    outcome: Option<StreamOutcomeHandle>,
+) -> axum::response::Response {
+    match api {
+        Api::Completions => {
+            crate::completions::create_streamer_with_outcome(rx, state, None, None, outcome)
+                .into_response()
+        }
+        Api::Chat => chat_completion::create_streamer_with_outcome(rx, state, None, None, outcome)
+            .into_response(),
+        Api::Messages => anthropic::create_streamer(rx, state, outcome, false).into_response(),
         Api::Responses => Sse::new(OpenResponsesStreamer::new(
             rx,
             state,
@@ -60,11 +85,26 @@ async fn wire(api: Api, case: &Fixture) -> Vec<Vec<u8>> {
             false,
             None,
             Default::default(),
-            None,
+            outcome,
         ))
         .into_response(),
+    }
+}
+
+async fn wire(api: Api, case: &Fixture) -> Vec<Vec<u8>> {
+    let (tx, rx) = mpsc::channel(case.deltas.len());
+    let reason = if case.calls.is_empty() {
+        "stop"
+    } else {
+        "tool_calls"
     };
-    body_frames(response).await
+    for (index, delta) in case.deltas.iter().enumerate() {
+        let last = index + 1 == case.deltas.len();
+        tx.try_send(chunk(api, delta.clone(), last.then_some(reason)))
+            .unwrap();
+    }
+    drop(tx);
+    body_frames(streamer(api, rx, Arc::new(empty_state()), None)).await
 }
 
 async fn body_frames(response: axum::response::Response) -> Vec<Vec<u8>> {
@@ -78,7 +118,7 @@ async fn body_frames(response: axum::response::Response) -> Vec<Vec<u8>> {
 }
 
 // A transport read can end inside a UTF-8 code point or either newline of the SSE separator.
-fn read_events(chunks: &[&[u8]], context: &str, mut emit: impl FnMut(&str, &str)) {
+fn read_prefix(chunks: &[&[u8]], context: &str, mut emit: impl FnMut(&str, &str)) -> bool {
     let mut pending = Vec::new();
     let mut event = String::new();
     let mut data = String::new();
@@ -110,8 +150,12 @@ fn read_events(chunks: &[&[u8]], context: &str, mut emit: impl FnMut(&str, &str)
             pending.clear();
         }
     }
+    pending.is_empty() && data.is_empty() && event.is_empty()
+}
+
+fn read_events(chunks: &[&[u8]], context: &str, emit: impl FnMut(&str, &str)) {
     assert!(
-        pending.is_empty() && data.is_empty() && event.is_empty(),
+        read_prefix(chunks, context, emit),
         "{context}: truncated SSE"
     );
 }
@@ -351,7 +395,11 @@ fn responses(events: &[Value], context: &str) -> Output {
 async fn collect(api: Api, fixture: &Fixture) -> Vec<Value> {
     let context = format!("{api:?} {}", fixture.label);
     let frames = wire(api, fixture).await;
-    let mut records = events(&frames, &context);
+    decode(api, &frames, &context)
+}
+
+fn decode(api: Api, frames: &[Vec<u8>], context: &str) -> Vec<Value> {
+    let mut records = events(frames, context);
     if !matches!(api, Api::Messages) {
         assert_eq!(
             records.pop(),
@@ -364,7 +412,7 @@ async fn collect(api: Api, fixture: &Fixture) -> Vec<Value> {
         .map(|(name, data)| {
             let value: Value =
                 serde_json::from_str(data).unwrap_or_else(|e| panic!("{context}: {data} {e}"));
-            if matches!(api, Api::Chat) {
+            if matches!(api, Api::Chat | Api::Completions) {
                 assert!(name.is_empty(), "{context}");
             } else {
                 assert_eq!(&value["type"], name, "{context}");
@@ -378,6 +426,16 @@ async fn check(api: Api, fixture: &Fixture) {
     let context = format!("{api:?} {}", fixture.label);
     let parsed = collect(api, fixture).await;
     let output = match api {
+        Api::Completions => {
+            let mut output = Output::default();
+            for (i, event) in parsed.iter().enumerate() {
+                let choice = &event["choices"][0];
+                let reason = (i + 1 == parsed.len()).then_some("stop");
+                assert_eq!(choice["finish_reason"].as_str(), reason, "{context}");
+                output.text.push_str(string(choice, "text", &context));
+            }
+            output
+        }
         Api::Chat => chat(&parsed, &context),
         Api::Messages => messages(&parsed, &context),
         Api::Responses => responses(&parsed, &context),
@@ -473,7 +531,6 @@ async fn interleaved_reasoning_and_text() {
 
 #[tokio::test]
 async fn completion_text() {
-    use mistralrs_core::{CompletionChunkChoice, CompletionChunkResponse};
     let parts = [
         "e",
         "\u{301}\n",
@@ -482,37 +539,22 @@ async fn completion_text() {
         "\u{1f4bb}",
         "\r\n\r\ndata: [DONE]",
     ];
-    let (tx, rx) = mpsc::channel(parts.len());
-    for (i, text) in parts.iter().enumerate() {
-        tx.send(Response::CompletionChunk(CompletionChunkResponse {
-            id: "cmpl-test".into(),
-            model: "test".into(),
-            created: 0,
-            object: "text_completion".into(),
-            system_fingerprint: "local".into(),
-            usage: None,
-            adapter_generation: None,
-            choices: vec![CompletionChunkChoice {
-                text: (*text).into(),
-                logprobs: None,
-                index: 0,
-                finish_reason: (i + 1 == parts.len()).then(|| "stop".into()),
-            }],
-        }))
-        .await
-        .unwrap();
+    let case = Fixture {
+        label: "completion text".into(),
+        deltas: parts.into_iter().map(text_delta).collect(),
+        content: parts.concat(),
+        reasoning: String::new(),
+        calls: vec![],
+    };
+    check(Api::Completions, &case).await;
+}
+
+fn text_delta(text: &str) -> Delta {
+    Delta {
+        role: "assistant".into(),
+        content: Some(text.into()),
+        audio: None,
+        reasoning_content: None,
+        tool_calls: None,
     }
-    drop(tx);
-    let response = crate::completions::create_streamer(rx, Arc::new(empty_state()), None, None)
-        .into_response();
-    let frames = body_frames(response).await;
-    let mut records = events(&frames, "Completions");
-    assert_eq!(records.pop(), Some((String::new(), "[DONE]".into())));
-    let mut text = String::new();
-    for (name, payload) in records {
-        assert!(name.is_empty());
-        let event: Value = serde_json::from_str(&payload).unwrap();
-        text.push_str(event["choices"][0]["text"].as_str().unwrap());
-    }
-    assert_eq!(text, parts.concat());
 }

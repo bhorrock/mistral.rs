@@ -194,3 +194,11 @@ diff --git a/mistralrs-core/src/tools/parsers/unicode/streaming.rs b/mistralrs-c
              for (source, size) in [("whole", case.input.len()), ("bytewise", 1)] {
                  let mut deltas = Vec::new();
                  let bytes: Vec<_> = case.input.as_bytes().chunks(size).collect();
+@@ -340,6 +340,6 @@
+ #[test]
+ fn termination_at_every_tool_byte() {
+-    for parser in PARSERS.iter() {
++    for parser in text_parsers() {
+         for &(syntax, template) in templates(parser.format()) {
+             let mut case = Case::new(parser.format(), syntax, template);
+             // Llama's incomplete JSON fallback loses coalesced leading text. Test its standalone call here.

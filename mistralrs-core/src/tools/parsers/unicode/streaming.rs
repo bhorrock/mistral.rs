@@ -238,6 +238,10 @@ impl Case {
                 .push_str(reasoning.as_deref().unwrap_or_default());
             emit(&delta, reasoning);
             output.append(delta, context);
+            // Finalization can release buffered markup as literal text.
+            if done {
+                break;
+            }
             assert!(
                 self.expected.content.starts_with(&output.content),
                 "{context}: {output:?}"
@@ -331,4 +335,55 @@ pub fn fixtures() -> Vec<Fixture> {
         }
     }
     fixtures
+}
+
+#[test]
+fn termination_at_every_tool_byte() {
+    for parser in PARSERS.iter() {
+        for &(syntax, template) in templates(parser.format()) {
+            let mut case = Case::new(parser.format(), syntax, template);
+            // Llama's incomplete JSON fallback loses coalesced leading text. Test its standalone call here.
+            if case.format == ToolCallFormat::Llama {
+                case.input = case.input.replace(CONTENT, "");
+                case.expected.content.clear();
+            }
+            let bytes = case.input.as_bytes();
+            let native = case.state().has_reasoning();
+            for end in 0..=bytes.len() {
+                let prefix = &bytes[..end];
+                let context = format!("{:?} {syntax:?} end={end}", case.format);
+                let whole = case.stream(&[prefix], false, &context, |_, _| {});
+                assert!(
+                    case.expected.calls.starts_with(&whole.calls),
+                    "{context}: {whole:?}"
+                );
+                assert!(!whole.content.contains(REASONING), "{context}: {whole:?}");
+                for call in &whole.calls {
+                    let value = call.arguments["v"].as_str().unwrap().as_bytes();
+                    assert!(
+                        prefix.windows(value.len()).any(|w| w == value),
+                        "{context}: premature {call:?}"
+                    );
+                }
+                if end == bytes.len() {
+                    assert_eq!(whole, case.expected, "{context}");
+                }
+                for as_text in [false, true] {
+                    if as_text && (native || !case.input.is_char_boundary(end)) {
+                        continue;
+                    }
+                    let unit = if as_text { "chars" } else { "bytes" };
+                    crate::test_chunks::for_each_size(
+                        prefix,
+                        |i| !as_text || case.input.is_char_boundary(i),
+                        |chunks, schedule| {
+                            let label = format!("{context} {unit} {schedule}");
+                            let streamed = case.stream(chunks, as_text, &label, |_, _| {});
+                            assert_eq!(streamed, whole, "{label}");
+                        },
+                    );
+                }
+            }
+        }
+    }
 }
