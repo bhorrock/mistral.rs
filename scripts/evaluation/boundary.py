@@ -166,7 +166,7 @@ def main(args):
     lifecycle = (
         nullcontext((Client(args.url, timeout=args.timeout), None))
         if args.url
-        else server(args, "none", log_path, args.timeout)
+        else server(args, "none", log_path)
     )
     with lifecycle as (client, _), log.open("a") as out:
         meta = inventory(client, args.backend)

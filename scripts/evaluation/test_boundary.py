@@ -1,5 +1,7 @@
+import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from scripts.bench_nvfp4_serving import DEFAULT_SEED
 
@@ -8,6 +10,28 @@ from .context import POSITIONS, retrieval
 
 
 class Boundary(unittest.TestCase):
+    def test_managed_cuda_launch(self):
+        from .boundary import arguments, main
+
+        with (
+            tempfile.TemporaryDirectory() as root,
+            patch("sys.argv", ["boundary", "--backend", "cuda", "--output", root]),
+            patch("socket.socket") as sock,
+            patch("subprocess.Popen") as launch,
+        ):
+            sock.return_value.__enter__.return_value.getsockname.return_value = (
+                "127.0.0.1",
+                1234,
+            )
+            launch.return_value.poll.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "Server exited"):
+                main(arguments())
+            cmd = launch.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("--max-model-len") + 1], str(ANCHOR))
+            self.assertEqual(cmd[cmd.index("--dtype") + 1], "f16")
+            self.assertNotIn("--isq", cmd)
+            self.assertNotIn("--cpu", cmd)
+
     def test_anchored_filler(self):
         def controlled(n, position):
             return retrieval(
@@ -91,7 +115,6 @@ class Boundary(unittest.TestCase):
 
     def test_reuse_original(self):
         import json
-        import tempfile
         from pathlib import Path
 
         from .boundary import REVISION, original
