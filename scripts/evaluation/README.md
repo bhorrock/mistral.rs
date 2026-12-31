@@ -165,3 +165,32 @@ The median of the ten paired latency ratios (mistral.rs CUDA FP16 seconds
 divided by vLLM BF16 seconds) was 15.99. At 32,768 the respective times
 were 226.7 and 12.45 seconds. This comparison uses one timed observation
 per length and different execution precisions.
+
+### FP16 comparison on DGX Spark
+
+The [vLLM FP16 replay](nemotron-vllm-fp16-middle.csv) reported model ID
+`nemotron-decision-fp16` and a 32,769-token limit. The probe checked each
+request fingerprint and input token count before printing a result.
+The recipe requested the same checkpoint revision as mistral.rs CUDA and
+FP16 execution. The server alias alone cannot verify the loaded revision
+or dtype. The CSV preserves console order and the reported P(red) delta
+(vLLM minus mistral.rs CUDA), calculated before rounding the probabilities.
+
+Both FP16 engines on CUDA got the same six cases right and the same four
+wrong, including the drop from 25,216 to 25,344 and recovery at 26,624.
+The saved Metal choices also match all ten vLLM FP16 choices. The CUDA
+summary only supports comparison of correctness and P(red) across all
+lengths. Eight absolute differences were below 0.04 percentage points.
+At 25,088 and 26,624 vLLM assigned red 7.558 and 3.866 percentage points
+less, respectively. Keep these cases when checking probability drift.
+
+| Rendered tokens | mistral.rs CUDA FP16 (s) | vLLM FP16 (s) | Latency ratio |
+| ---: | ---: | ---: | ---: |
+| 16,384 | 56.7 | 4.67 | 12.14x |
+| 25,344 | 134.7 | 8.42 | 16.00x |
+| 32,768 | 226.7 | 12.58 | 18.02x |
+
+The median paired latency ratio across all ten lengths was 15.82x. Each
+length has one timing per engine, including the imported 32,768-token
+CUDA observation. Repeat with warmups and profile the same requests
+before attributing the gap to an individual kernel.
