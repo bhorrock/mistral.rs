@@ -138,7 +138,7 @@ async fn client_disconnect_and_retry() {
 #[tokio::test]
 async fn token_limit() {
     let state = Arc::new(empty_state());
-    for api in [Api::Chat, Api::Completions, Api::Messages] {
+    for api in APIS {
         for tail in ["", RETRY] {
             let label = format!("{api:?} length tail={tail:?}");
             let input = vec![
@@ -150,7 +150,18 @@ async fn token_limit() {
             assert!(outcome.snapshot().error.is_none(), "{label}");
             assert_eq!(text(api, &events), format!("{FIRST}{tail}"), "{label}");
             let (last, prior) = events.split_last().expect(&label);
-            if matches!(api, Api::Messages) {
+            if matches!(api, Api::Responses) {
+                assert_eq!(last["type"], "response.incomplete", "{label}");
+                assert_eq!(last["response"]["status"], "incomplete", "{label}");
+                assert_eq!(
+                    last["response"]["incomplete_details"]["reason"], "max_output_tokens",
+                    "{label}"
+                );
+                assert!(
+                    prior.iter().all(|e| e["type"] != "response.completed"),
+                    "{label}"
+                );
+            } else if matches!(api, Api::Messages) {
                 assert_eq!(last["type"], "message_stop", "{label}");
                 assert_eq!(
                     prior.last().unwrap()["delta"]["stop_reason"],
@@ -230,5 +241,63 @@ async fn unfinished_reasoning_does_not_leak_into_retry() {
             .collect();
         assert_eq!(reasoning, hidden, "{label}");
         retry(api, &state).await;
+    }
+}
+
+#[tokio::test]
+async fn length_stop_with_a_complete_tool() {
+    let state = Arc::new(empty_state());
+    let mut call = tools_only().deltas.into_iter().next().unwrap();
+    call.tool_calls.as_mut().unwrap().truncate(1);
+    for api in [Api::Chat, Api::Messages, Api::Responses] {
+        let label = format!("{api:?} length with tool");
+        let input = vec![
+            chunk(api, text_delta(FIRST), None),
+            chunk(api, call.clone(), Some("length")),
+        ];
+        let (events, _) = run(api, &state, input, &label).await;
+        let last = events.last().unwrap();
+        assert_eq!(text(api, &events), FIRST);
+        match api {
+            Api::Chat => {
+                assert_eq!(last["choices"][0]["finish_reason"], "length");
+                assert_eq!(
+                    last["choices"][0]["delta"]["tool_calls"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            Api::Messages => {
+                assert_eq!(
+                    events[events.len() - 2]["delta"]["stop_reason"],
+                    "max_tokens"
+                );
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|e| e["content_block"]["type"] == "tool_use")
+                        .count(),
+                    1
+                );
+            }
+            Api::Responses => {
+                assert_eq!(last["type"], "response.incomplete");
+                let items = last["response"]["output"].as_array().unwrap();
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0]["status"], "incomplete");
+                assert_eq!(items[1]["type"], "function_call");
+                assert_eq!(items[1]["status"], "completed");
+                for event in events
+                    .iter()
+                    .filter(|e| e["type"] == "response.output_item.done")
+                {
+                    let index = event["output_index"].as_u64().unwrap() as usize;
+                    assert_eq!(event["item"], items[index]);
+                }
+            }
+            Api::Completions => unreachable!(),
+        }
     }
 }

@@ -188,6 +188,23 @@ fn inject_context_messages(request: &mut NormalRequest) -> usize {
     get_messages(request).len() - client_messages
 }
 
+fn executable_call<'a>(
+    finish: Option<&str>,
+    calls: Option<&'a [ToolCallResponse]>,
+) -> Option<&'a ToolCallResponse> {
+    if finish != Some("tool_calls") {
+        return None;
+    }
+    let calls = calls?;
+    if calls.len() > 1 {
+        tracing::warn!(
+            "Model returned {} tool calls; executing only the first.",
+            calls.len()
+        );
+    }
+    calls.first()
+}
+
 /// Structured `tool_calls` field for the assistant message. Required by templates (Gemma 4 etc.) that render from `message.tool_calls`.
 fn build_tool_calls_field(tc: &ToolCallResponse) -> MessageContent {
     let mut tc_map = IndexMap::new();
@@ -1463,22 +1480,13 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                 };
                 usage_accumulator.add(&done.usage);
 
-                let tc_opt = match &done.choices[0].message.tool_calls {
-                    Some(calls) if !calls.is_empty() => {
-                        if calls.len() > 1 {
-                            tracing::warn!(
-                                "Model returned {} tool calls; executing only the first.",
-                                calls.len()
-                            );
-                        }
-                        Some(&calls[0])
-                    }
-                    _ => None,
-                };
-
-                let routed = tc_opt
-                    .filter(|_| round < max_rounds)
-                    .and_then(|tc| Some((tc, dispatch_ctx.route(&tc.function.name)?)));
+                let choice = &done.choices[0];
+                let routed = executable_call(
+                    Some(choice.finish_reason.as_str()),
+                    choice.message.tool_calls.as_deref(),
+                )
+                .filter(|_| round < max_rounds)
+                .and_then(|tc| Some((tc, dispatch_ctx.route(&tc.function.name)?)));
                 let Some((tc, route)) = routed else {
                     save_session(&this_clone, &session_id, &visible_req, injected_messages);
                     let mut final_resp = done.clone();
@@ -1534,22 +1542,13 @@ pub(super) async fn agentic_loop(this: Arc<Engine>, mut request: NormalRequest) 
                     break;
                 };
 
-                let tc_opt = match &final_chunk.choices[0].delta.tool_calls {
-                    Some(calls) if !calls.is_empty() => {
-                        if calls.len() > 1 {
-                            tracing::warn!(
-                                "Model returned {} tool calls; executing only the first.",
-                                calls.len()
-                            );
-                        }
-                        Some(&calls[0])
-                    }
-                    _ => None,
-                };
-
-                let routed = tc_opt
-                    .filter(|_| round < max_rounds)
-                    .and_then(|tc| Some((tc, dispatch_ctx.route(&tc.function.name)?)));
+                let choice = &final_chunk.choices[0];
+                let routed = executable_call(
+                    choice.finish_reason.as_deref(),
+                    choice.delta.tool_calls.as_deref(),
+                )
+                .filter(|_| round < max_rounds)
+                .and_then(|tc| Some((tc, dispatch_ctx.route(&tc.function.name)?)));
                 let Some((tc, route)) = routed else {
                     save_session(&this_clone, &session_id, &visible_req, injected_messages);
                     send_final_chunk(final_chunk, &usage_accumulator, &session_id, &user_sender)
@@ -1659,6 +1658,15 @@ mod tests {
             adapter_generation: None,
             session_id: None,
         }
+    }
+
+    #[test]
+    fn interrupted_calls_are_returned_without_dispatch() {
+        let calls = [weather_call()];
+        for finish in [None, Some("length"), Some("canceled")] {
+            assert!(executable_call(finish, Some(&calls)).is_none());
+        }
+        assert!(executable_call(Some("tool_calls"), Some(&calls)).is_some());
     }
 
     #[tokio::test]

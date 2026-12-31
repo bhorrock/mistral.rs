@@ -121,13 +121,13 @@ pub(crate) fn parse_gemma4_tool_calls(message: &str) -> Result<Option<String>> {
         let abs_start = search_start + rel_pos + prefix.len();
 
         let Some(brace_rel) = message[abs_start..].find('{') else {
-            return Ok(None);
+            break;
         };
         let name = message[abs_start..abs_start + brace_rel].trim().to_string();
         let brace_abs = abs_start + brace_rel;
 
         let Some((inner, after_brace)) = extract_matched_braces(message, brace_abs) else {
-            return Ok(None);
+            break;
         };
 
         let arguments = gemma4_args_to_json(inner)?;

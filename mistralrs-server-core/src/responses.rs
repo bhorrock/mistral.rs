@@ -56,7 +56,7 @@ use crate::{
         enums::{ItemStatus, ResponseStatus},
         events::StreamingState,
         items::{InputItem, MessageContentParam, OutputItem, ShellCallOutputPart},
-        resource::{ResponseError, ResponseResource, ResponseUsage},
+        resource::{IncompleteDetails, ResponseError, ResponseResource, ResponseUsage},
     },
     skills::SkillStore,
     streaming::{get_keep_alive_interval, observe_response, DoneState, StreamOutcomeHandle},
@@ -776,6 +776,40 @@ pub enum OpenResponsesStreamEvent {
     },
 }
 
+fn finish_resource(resource: &mut ResponseResource, limited: bool) {
+    if limited {
+        resource.status = ResponseStatus::Incomplete;
+        resource.incomplete_details = Some(IncompleteDetails::max_output_tokens());
+        for item in &mut resource.output {
+            if let OutputItem::Message { status, .. } | OutputItem::Reasoning { status, .. } = item
+            {
+                *status = ItemStatus::Incomplete;
+            }
+        }
+    } else {
+        resource.complete(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+    }
+}
+
+fn terminal_event(sequence_number: u64, response: ResponseResource) -> OpenResponsesStreamEvent {
+    if response.status == ResponseStatus::Incomplete {
+        OpenResponsesStreamEvent::ResponseIncomplete {
+            sequence_number,
+            response,
+        }
+    } else {
+        OpenResponsesStreamEvent::ResponseCompleted {
+            sequence_number,
+            response,
+        }
+    }
+}
+
 fn api_error_code(error: &ApiError) -> String {
     error.code.clone().unwrap_or_else(|| match error.kind {
         ApiErrorKind::InvalidRequest => "invalid_request".to_string(),
@@ -1433,6 +1467,11 @@ impl futures::Stream for OpenResponsesStreamer {
                         if all_finished {
                             let mut response =
                                 this.build_current_response(ResponseStatus::Completed);
+                            let limited = chat_chunk
+                                .choices
+                                .iter()
+                                .any(|c| c.finish_reason.as_deref() == Some("length"));
+                            finish_resource(&mut response, limited);
                             this.output.finish(
                                 &mut this.streaming_state,
                                 &this.files,
@@ -1441,22 +1480,12 @@ impl futures::Stream for OpenResponsesStreamer {
                             );
                             let seq = this.streaming_state.next_sequence_number();
                             response.adapter_generation = chat_chunk.adapter_generation.clone();
-                            response.completed_at = Some(
-                                SystemTime::now()
-                                    .duration_since(UNIX_EPOCH)
-                                    .unwrap()
-                                    .as_secs(),
-                            );
-
                             // Add usage from chunk if available
                             if let Some(usage) = &chat_chunk.usage {
                                 response.usage = Some(ResponseUsage::from(usage));
                             }
 
-                            events_to_emit.push(OpenResponsesStreamEvent::ResponseCompleted {
-                                sequence_number: seq,
-                                response,
-                            });
+                            events_to_emit.push(terminal_event(seq, response));
 
                             self.done_state = DoneState::SendingDone;
                         }
@@ -1492,15 +1521,12 @@ impl futures::Stream for OpenResponsesStreamer {
                             &self.output.items,
                             &self.files,
                         );
-                        let event = OpenResponsesStreamEvent::ResponseCompleted {
-                            sequence_number: seq,
-                            response,
-                        };
+                        let event = terminal_event(seq, response);
                         self.done_state = DoneState::SendingDone;
                         self.events.push(event.clone());
                         Poll::Ready(Some(
                             Event::default()
-                                .event("response.completed")
+                                .event(get_event_type(&event))
                                 .json_data(event),
                         ))
                     }
@@ -1740,7 +1766,6 @@ fn chat_response_to_response_resource(
         }
     }
 
-    resource.status = ResponseStatus::Completed;
     resource.output = output_items;
     resource.output_text = if output_text_parts.is_empty() {
         None
@@ -1754,11 +1779,12 @@ fn chat_response_to_response_resource(
     };
     resource.usage = Some(ResponseUsage::from(&chat_resp.usage));
     resource.metadata = metadata;
-    resource.completed_at = Some(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+    finish_resource(
+        &mut resource,
+        chat_resp
+            .choices
+            .iter()
+            .any(|c| c.finish_reason == "length"),
     );
 
     // Populate request parameters from context
@@ -2756,9 +2782,8 @@ mod tests {
         assert_eq!(text, "hello");
     }
 
-    #[test]
-    fn response_resource_preserves_the_request_facing_model() {
-        let mut chat_response = ChatCompletionResponse {
+    fn test_chat_response() -> ChatCompletionResponse {
+        ChatCompletionResponse {
             id: "chatcmpl_test".to_string(),
             choices: Vec::new(),
             created: 1,
@@ -2786,7 +2811,67 @@ mod tests {
             agentic_tool_calls: None,
             files: None,
             session_id: None,
-        };
+        }
+    }
+
+    #[test]
+    fn limited_response_keeps_complete_tools_and_marks_text_incomplete() {
+        let mut chat = test_chat_response();
+        chat.choices.push(mistralrs_core::Choice {
+            index: 0,
+            finish_reason: "length".into(),
+            stop_sequence: None,
+            logprobs: None,
+            message: mistralrs_core::ResponseMessage {
+                role: "assistant".into(),
+                audio: None,
+                content: Some("partial".into()),
+                reasoning_content: None,
+                tool_calls: Some(vec![mistralrs_core::ToolCallResponse {
+                    index: 0,
+                    id: "call_1".into(),
+                    tp: mistralrs_core::ToolCallType::Function,
+                    function: mistralrs_core::CalledFunction {
+                        name: "echo".into(),
+                        arguments: "{}".into(),
+                    },
+                }]),
+            },
+        });
+        let response = chat_response_to_response_resource(
+            &chat,
+            "resp".into(),
+            "test".into(),
+            None,
+            &RequestContext::default(),
+            &[],
+            &[],
+        );
+        assert_eq!(response.status, ResponseStatus::Incomplete);
+        assert!(response.completed_at.is_none());
+        assert_eq!(
+            json!(response)["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert!(matches!(
+            response.output[0],
+            OutputItem::FunctionCall {
+                status: ItemStatus::Completed,
+                ..
+            }
+        ));
+        assert!(matches!(
+            response.output[1],
+            OutputItem::Message {
+                status: ItemStatus::Incomplete,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn response_resource_preserves_the_request_facing_model() {
+        let mut chat_response = test_chat_response();
 
         let response = chat_response_to_response_resource(
             &chat_response,

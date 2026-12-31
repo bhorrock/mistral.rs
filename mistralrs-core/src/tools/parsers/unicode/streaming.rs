@@ -349,6 +349,11 @@ fn termination_at_every_tool_byte() {
             }
             let bytes = case.input.as_bytes();
             let native = case.state().has_reasoning();
+            let call_end = match case.format {
+                ToolCallFormat::Atem => Some("</atem:invoke>"),
+                ToolCallFormat::Gemma4 => Some(r#"<|"|>}"#),
+                _ => None,
+            };
             for end in 0..=bytes.len() {
                 let prefix = &bytes[..end];
                 let context = format!("{:?} {syntax:?} end={end}", case.format);
@@ -358,6 +363,13 @@ fn termination_at_every_tool_byte() {
                     "{context}: {whole:?}"
                 );
                 assert!(!whole.content.contains(REASONING), "{context}: {whole:?}");
+                if let Some(marker) = call_end {
+                    let completed = prefix
+                        .windows(marker.len())
+                        .filter(|w| *w == marker.as_bytes())
+                        .count();
+                    assert_eq!(whole.calls.len(), completed, "{context}");
+                }
                 for call in &whole.calls {
                     let value = call.arguments["v"].as_str().unwrap().as_bytes();
                     assert!(

@@ -187,16 +187,70 @@ enum AgentStreamState {
     Done,
 }
 
+fn streamed_step_response() -> ChatCompletionResponse {
+    ChatCompletionResponse {
+        id: String::new(),
+        choices: vec![],
+        created: 0,
+        model: String::new(),
+        system_fingerprint: String::new(),
+        object: String::new(),
+        usage: crate::Usage {
+            completion_tokens: 0,
+            prompt_tokens: 0,
+            total_tokens: 0,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+            avg_tok_per_sec: 0.0,
+            avg_prompt_tok_per_sec: 0.0,
+            avg_compl_tok_per_sec: 0.0,
+            total_time_sec: 0.0,
+            total_prompt_time_sec: 0.0,
+            total_completion_time_sec: 0.0,
+        },
+        adapter_generation: None,
+        agentic_tool_calls: None,
+        files: None,
+        session_id: None,
+    }
+}
+
+fn interrupted_turn(
+    steps: &mut Vec<AgentStep>,
+    response: ChatCompletionResponse,
+    tool_calls: Vec<ToolCallResponse>,
+    final_response: Option<String>,
+    reason: &str,
+) -> AgentResponse {
+    steps.push(AgentStep {
+        response,
+        tool_calls,
+        tool_results: Vec::new(),
+    });
+    AgentResponse {
+        iterations: steps.len(),
+        steps: std::mem::take(steps),
+        final_response,
+        stop_reason: AgentStopReason::Error(format!(
+            "Generation ended with {reason}. Tool calls were not executed."
+        )),
+    }
+}
+
 /// Stream of agent events during execution
 pub struct AgentStream<'a> {
     agent: &'a Agent,
     state: AgentStreamState,
     model_stream: Option<crate::model::Stream<'a>>,
+    pending_event: Option<AgentEvent>,
 }
 
 impl<'a> AgentStream<'a> {
     /// Get the next event from the agent stream
     pub async fn next(&mut self) -> Option<AgentEvent> {
+        if let Some(event) = self.pending_event.take() {
+            return Some(event);
+        }
         loop {
             match &mut self.state {
                 AgentStreamState::Done => return None,
@@ -226,92 +280,78 @@ impl<'a> AgentStream<'a> {
                                         ..
                                     }) = choices.first()
                                     {
-                                        // Accumulate content
-                                        if let Some(text) = content {
-                                            accumulated_content.push_str(text);
-                                            return Some(AgentEvent::TextDelta(text.clone()));
-                                        }
-
-                                        // Accumulate tool calls
                                         if let Some(calls) = tool_calls {
                                             accumulated_tool_calls.extend(calls.clone());
                                         }
-
-                                        // Check if done
-                                        if finish_reason.is_some() {
-                                            self.model_stream = None;
-
-                                            if accumulated_tool_calls.is_empty() {
-                                                // No tool calls - we're done
-                                                let final_response =
-                                                    if accumulated_content.is_empty() {
-                                                        None
-                                                    } else {
-                                                        Some(accumulated_content.clone())
-                                                    };
-
-                                                let stop_reason = if final_response.is_some() {
-                                                    AgentStopReason::TextResponse
-                                                } else {
-                                                    AgentStopReason::NoAction
-                                                };
-
-                                                let response = AgentResponse {
-                                                    steps: steps.clone(),
-                                                    final_response,
-                                                    iterations: *iteration + 1,
-                                                    stop_reason,
-                                                };
-
-                                                self.state = AgentStreamState::Done;
-                                                return Some(AgentEvent::Complete(response));
-                                            } else {
-                                                // Transition to executing tools
-                                                let tool_calls = accumulated_tool_calls.clone();
-                                                let event =
-                                                    AgentEvent::ToolCallsStart(tool_calls.clone());
-
-                                                // Create a placeholder response for the step
-                                                let placeholder_response = ChatCompletionResponse {
-                                                    id: String::new(),
-                                                    choices: vec![],
-                                                    created: 0,
-                                                    model: String::new(),
-                                                    system_fingerprint: String::new(),
-                                                    object: String::new(),
-                                                    usage: crate::Usage {
-                                                        completion_tokens: 0,
-                                                        prompt_tokens: 0,
-                                                        total_tokens: 0,
-                                                        prompt_tokens_details: None,
-                                                        completion_tokens_details: None,
-                                                        avg_tok_per_sec: 0.0,
-                                                        avg_prompt_tok_per_sec: 0.0,
-                                                        avg_compl_tok_per_sec: 0.0,
-                                                        total_time_sec: 0.0,
-                                                        total_prompt_time_sec: 0.0,
-                                                        total_completion_time_sec: 0.0,
-                                                    },
-                                                    adapter_generation: None,
-                                                    agentic_tool_calls: None,
-                                                    files: None,
-                                                    session_id: None,
-                                                };
-
-                                                self.state = AgentStreamState::ExecutingTools {
-                                                    messages: messages.clone(),
-                                                    iteration: *iteration,
-                                                    response: placeholder_response,
-                                                    tool_calls: tool_calls.clone(),
-                                                    tool_results: Vec::new(),
-                                                    pending_indices: (0..tool_calls.len())
-                                                        .collect(),
-                                                    steps: steps.clone(),
-                                                };
-
-                                                return Some(event);
-                                            }
+                                        if let Some(text) = content {
+                                            accumulated_content.push_str(text);
                                         }
+                                        let Some(reason) = finish_reason else {
+                                            if let Some(text) = content {
+                                                return Some(AgentEvent::TextDelta(text.clone()));
+                                            }
+                                            continue;
+                                        };
+                                        self.model_stream = None;
+                                        let event = if !accumulated_tool_calls.is_empty()
+                                            && reason != "tool_calls"
+                                        {
+                                            let response = interrupted_turn(
+                                                steps,
+                                                streamed_step_response(),
+                                                std::mem::take(accumulated_tool_calls),
+                                                (!accumulated_content.is_empty())
+                                                    .then(|| std::mem::take(accumulated_content)),
+                                                reason,
+                                            );
+                                            self.state = AgentStreamState::Done;
+                                            AgentEvent::Complete(response)
+                                        } else if accumulated_tool_calls.is_empty() {
+                                            // No tool calls - we're done
+                                            let final_response = if accumulated_content.is_empty() {
+                                                None
+                                            } else {
+                                                Some(accumulated_content.clone())
+                                            };
+
+                                            let stop_reason = if final_response.is_some() {
+                                                AgentStopReason::TextResponse
+                                            } else {
+                                                AgentStopReason::NoAction
+                                            };
+
+                                            let response = AgentResponse {
+                                                steps: steps.clone(),
+                                                final_response,
+                                                iterations: *iteration + 1,
+                                                stop_reason,
+                                            };
+
+                                            self.state = AgentStreamState::Done;
+                                            AgentEvent::Complete(response)
+                                        } else {
+                                            // Transition to executing tools
+                                            let tool_calls = accumulated_tool_calls.clone();
+                                            let event =
+                                                AgentEvent::ToolCallsStart(tool_calls.clone());
+
+                                            self.state = AgentStreamState::ExecutingTools {
+                                                messages: messages.clone(),
+                                                iteration: *iteration,
+                                                response: streamed_step_response(),
+                                                tool_calls: tool_calls.clone(),
+                                                tool_results: Vec::new(),
+                                                pending_indices: (0..tool_calls.len()).collect(),
+                                                steps: steps.clone(),
+                                            };
+
+                                            event
+                                        };
+                                        if let Some(text) = content {
+                                            self.pending_event = Some(event);
+                                            return Some(AgentEvent::TextDelta(text.clone()));
+                                        }
+                                        return Some(event);
                                     }
                                 }
                                 Response::Done(response) => {
@@ -322,6 +362,21 @@ impl<'a> AgentStream<'a> {
                                         .and_then(|c| c.message.tool_calls.clone())
                                         .unwrap_or_default();
 
+                                    if let Some(choice) = response.choices.first() {
+                                        if !tool_calls.is_empty()
+                                            && choice.finish_reason != "tool_calls"
+                                        {
+                                            let result = interrupted_turn(
+                                                steps,
+                                                response.clone(),
+                                                tool_calls,
+                                                choice.message.content.clone(),
+                                                &choice.finish_reason,
+                                            );
+                                            self.state = AgentStreamState::Done;
+                                            return Some(AgentEvent::Complete(result));
+                                        }
+                                    }
                                     if tool_calls.is_empty() {
                                         let final_response = response
                                             .choices
@@ -580,6 +635,16 @@ impl Agent {
                 });
             }
 
+            if choice.finish_reason != "tool_calls" {
+                return Ok(interrupted_turn(
+                    &mut steps,
+                    response.clone(),
+                    tool_calls,
+                    choice.message.content.clone(),
+                    &choice.finish_reason,
+                ));
+            }
+
             // Execute tool calls (parallel or sequential based on config)
             let tool_results = if self.config.parallel_tool_execution {
                 self.execute_tools_parallel(&tool_calls).await
@@ -652,6 +717,7 @@ impl Agent {
                 steps: Vec::new(),
             },
             model_stream: Some(stream),
+            pending_event: None,
         })
     }
 
@@ -814,6 +880,30 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_turn_keeps_call_without_a_tool_result() {
+        let calls = vec![ToolCallResponse {
+            id: "one".into(),
+            index: 0,
+            tp: crate::ToolCallType::Function,
+            function: CalledFunction {
+                name: "echo".into(),
+                arguments: "{}".into(),
+            },
+        }];
+        let result = interrupted_turn(
+            &mut Vec::new(),
+            streamed_step_response(),
+            calls,
+            Some("partial".into()),
+            "length",
+        );
+        assert_eq!(result.steps[0].tool_calls[0].id, "one");
+        assert!(result.steps[0].tool_results.is_empty());
+        assert_eq!(result.final_response.as_deref(), Some("partial"));
+        assert!(matches!(result.stop_reason, AgentStopReason::Error(s) if s.contains("length")));
+    }
 
     #[test]
     fn test_agent_config_default() {
