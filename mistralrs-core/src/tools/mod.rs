@@ -595,6 +595,24 @@ mod tests {
     }
 
     #[test]
+    fn mistral_nemo_preserves_repeated_calls_and_unicode_content() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let text = "R\u{e9}sultat \u{1f4cb}";
+        let values = ["e\u{301}", "\u{5317}\u{4eac}"];
+        let batch = values.map(|v| json!({"name": "echo", "arguments": {"v": v}}));
+        let message = format!("{text}[TOOL_CALLS] {}\n", json!(batch));
+        let (content, calls) = matcher.get_call_with_content(&message).unwrap();
+        assert_eq!(content.as_deref(), Some(text));
+        assert_eq!(calls.len(), values.len());
+        for (index, call) in calls.iter().enumerate() {
+            assert_eq!(call.index, index);
+            assert_eq!(call.function.name, "echo");
+            let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+            assert_eq!(args, json!({"v": values[index]}));
+        }
+    }
+
+    #[test]
     fn mistral_nemo_parallel_calls_are_all_returned() {
         let tools = vec![test_tool("get_weather"), test_tool("get_time")];
         let matcher = ToolCallingMatcher::new(ToolChoice::Auto, Some(&tools)).unwrap();
