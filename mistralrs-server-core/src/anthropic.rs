@@ -1774,7 +1774,7 @@ fn handle_validation_error(e: anyhow::Error) -> AnthropicMessagesResponder {
     AnthropicMessagesResponder::ValidationError(e.into())
 }
 
-fn create_streamer(
+pub(crate) fn create_streamer(
     rx: Receiver<Response>,
     state: SharedMistralRsState,
     outcome: Option<StreamOutcomeHandle>,

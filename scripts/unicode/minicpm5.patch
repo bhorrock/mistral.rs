@@ -1,11 +1,30 @@
 diff --git a/mistralrs-core/src/tools/parsers/unicode.rs b/mistralrs-core/src/tools/parsers/unicode.rs
-index 42e5a0df..9678b395 100644
 --- a/mistralrs-core/src/tools/parsers/unicode.rs
 +++ b/mistralrs-core/src/tools/parsers/unicode.rs
-@@ -22,6 +22,49 @@ enum Syntax {
+@@ -1,10 +1,10 @@
+-use super::ToolCallFormat;
+-#[cfg(test)]
+-use super::{extract_model_specific_message, ToolFormatParser, PARSERS};
+-#[cfg(test)]
+-use crate::tools::{CalledFunctionParameters, ToolCallResponse, ToolCallingMatcher, ToolChoice};
+-
+-#[cfg(test)]
++#[cfg(test)]
++use super::extract_model_specific_message;
++use super::{ToolCallFormat, ToolFormatParser, PARSERS};
++#[cfg(test)]
++use crate::tools::{CalledFunctionParameters, ToolCallResponse};
++use crate::tools::{ToolCallingMatcher, ToolChoice};
++
+ const MINICPM5: &[&str] = &[
+     r#"<function name="echo"><param name="v">@</param></function>"#,
+     r#"<function name="echo"><param name="v"><![CDATA[@]]></param></function>"#,
+@@ -30,6 +30,49 @@
+     Quoted,
+     Raw,
      Bare,
- }
-
++}
++
 +struct MiniCpm5;
 +
 +impl ToolFormatParser for MiniCpm5 {
@@ -47,12 +66,10 @@ index 42e5a0df..9678b395 100644
 +fn matcher_for(format: ToolCallFormat) -> ToolCallingMatcher {
 +    let explicit = (format == ToolCallFormat::MiniCpm5).then_some(format);
 +    ToolCallingMatcher::new_with_format(ToolChoice::Auto, None, explicit).unwrap()
-+}
-+
+ }
+
  fn templates(format: ToolCallFormat) -> &'static [(Syntax, &'static str)] {
-     use Syntax::*;
-     match format {
-@@ -51,6 +94,10 @@ fn templates(format: ToolCallFormat) -> &'static [(Syntax, &'static str)] {
+@@ -61,6 +104,10 @@
              r#"{"v":@}"#,
              "\n```<\u{ff5c}tool\u{2581}call\u{2581}end\u{ff5c}>"
          ))],
@@ -63,11 +80,10 @@ index 42e5a0df..9678b395 100644
          ToolCallFormat::Harmony => unreachable!("Harmony uses a separate token parser"),
      }
  }
-@@ -135,19 +182,25 @@ fn minicpm5_markup_requires_explicit_selection() {
-     }
+@@ -150,18 +197,24 @@
  }
 
-+#[test]
+ #[test]
 +fn minicpm5_explicit_dispatch() {
 +    let matcher = matcher_for(ToolCallFormat::MiniCpm5);
 +    for template in MINICPM5 {
@@ -78,7 +94,7 @@ index 42e5a0df..9678b395 100644
 +    }
 +}
 +
- #[test]
++#[test]
  fn preserves_unicode_arguments() {
 -    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
      let values = unicode_values();
@@ -97,7 +113,7 @@ index 42e5a0df..9678b395 100644
              };
              for value in &values {
                  check(value);
-@@ -196,8 +249,8 @@ fn json_formats_decode_unicode_escapes() {
+@@ -210,8 +263,8 @@
 
  #[test]
  fn partial_and_damaged_calls_do_not_panic() {
@@ -108,7 +124,7 @@ index 42e5a0df..9678b395 100644
          for &(syntax, template) in templates(parser.format()) {
              let message = render(syntax, template, MIXED);
              for (i, ch) in message.char_indices() {
-@@ -205,7 +258,7 @@ fn partial_and_damaged_calls_do_not_panic() {
+@@ -219,7 +272,7 @@
                  let _ = parser.could_be_tool_call(prefix);
                  let _ = matcher.prefix_could_be_tool(prefix);
                  let damaged = format!("{prefix}\u{1f4bb}{}", &message[i + ch.len_utf8()..]);
@@ -118,7 +134,6 @@ index 42e5a0df..9678b395 100644
          }
      }
 diff --git a/mistralrs-core/src/tools/parsers/unicode/streaming.rs b/mistralrs-core/src/tools/parsers/unicode/streaming.rs
-index 98b6a241..f8e61bad 100644
 --- a/mistralrs-core/src/tools/parsers/unicode/streaming.rs
 +++ b/mistralrs-core/src/tools/parsers/unicode/streaming.rs
 @@ -1,9 +1,8 @@
@@ -134,7 +149,7 @@ index 98b6a241..f8e61bad 100644
  };
  use serde_json::{json, Value};
 
-@@ -71,6 +70,7 @@ impl Case {
+@@ -69,6 +68,7 @@
              format,
              ToolCallFormat::Atem
                  | ToolCallFormat::Inkling
@@ -142,16 +157,16 @@ index 98b6a241..f8e61bad 100644
                  | ToolCallFormat::Flint
                  | ToolCallFormat::Qwen
                  | ToolCallFormat::DeepSeek
-@@ -147,7 +147,7 @@ impl Case {
+@@ -145,7 +145,7 @@
              })
              .collect();
          assert_eq!(direct_calls, self.expected.calls, "{context}: direct");
--        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+-        let matcher = ToolCallingMatcher::new_with_format(ToolChoice::Auto, None, None).unwrap();
 +        let matcher = matcher_for(self.format);
          let (content, calls) = matcher
              .get_call_with_content(text)
              .unwrap_or_else(|err| panic!("{context}: {err}"));
-@@ -246,11 +246,11 @@ impl Case {
+@@ -253,11 +253,11 @@
 
  #[test]
  fn streaming_chunk_invariance() {
@@ -165,3 +180,17 @@ index 98b6a241..f8e61bad 100644
              let bytes = case.input.as_bytes();
              for as_text in [false, true] {
                  if as_text && case.state().has_reasoning() {
+@@ -292,11 +292,11 @@
+ #[cfg(feature = "streaming-test-utils")]
+ pub fn fixtures() -> Vec<Fixture> {
+     let mut fixtures = Vec::new();
+-    for parser in PARSERS.iter() {
++    for parser in text_parsers() {
+         for &(syntax, template) in templates(parser.format()) {
+             let case = Case::new(parser.format(), syntax, template);
+             let label = format!("{:?} {syntax:?}", case.format);
+-            let complete = case.complete(parser.as_ref(), &label);
++            let complete = case.complete(parser, &label);
+             for (source, size) in [("whole", case.input.len()), ("bytewise", 1)] {
+                 let mut deltas = Vec::new();
+                 let bytes: Vec<_> = case.input.as_bytes().chunks(size).collect();

@@ -48,6 +48,9 @@ zip.workspace = true
 accelerate-src = { workspace = true, optional = true }
 intel-mkl-src = { workspace = true, optional = true }
 
+[dev-dependencies]
+mistralrs-core = { workspace = true, features = ["streaming-test-utils"] }
+
 [features]
 default = ["swagger-ui"]
 swagger-ui = ["dep:utoipa-swagger-ui"]

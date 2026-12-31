@@ -5,7 +5,7 @@ set -euo pipefail
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 cd "$root"
 base=3de766de0d2742f8362eef532d76f2be354bf9aa
-parser=ba741d7d7963b1ce79808182ffd98394f8dff60b
+parser=cbe79c2d1e63197e20fdfc29ee0206b9298d2361
 if ! git cat-file -e "$parser^{commit}" 2>/dev/null; then
     echo "Fetch the public parser first with git fetch https://github.com/bhorrock/mistral.rs.git minicpm5-upstream" >&2
     exit 1
@@ -18,4 +18,4 @@ git diff "$base" "$parser" -- mistralrs-core/src/tools | (cd "$work" && git appl
 cd "$work"
 git apply scripts/unicode/minicpm5.patch
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-cargo test --offline --locked -p mistralrs-core --lib tools::
+cargo test --offline --locked -p mistralrs-core -p mistralrs-server-core --lib "$@" -- tools:: unicode_sse

@@ -117,7 +117,7 @@ mod sequence;
 mod special_text;
 pub mod speculative;
 mod speech_models;
-#[cfg(test)]
+#[cfg(any(test, feature = "streaming-test-utils"))]
 mod test_chunks;
 mod toml_selector;
 mod tools;
@@ -3049,12 +3049,15 @@ impl MistralRs {
     }
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "streaming-test-utils"))]
+#[doc(hidden)]
+pub mod streaming_test_utils {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    pub use crate::test_chunks::for_each_chunking;
+    #[cfg(feature = "streaming-test-utils")]
+    pub use crate::tools::parsers::unicode::streaming::{fixtures, Fixture};
 
-    fn empty_state() -> MistralRs {
+    pub fn empty_state() -> MistralRs {
         MistralRs {
             engines: RwLock::new(HashMap::new()),
             unloaded_models: RwLock::new(HashMap::new()),
@@ -3067,6 +3070,14 @@ mod tests {
             next_request_id: Mutex::new(RefCell::new(1)),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    use super::streaming_test_utils::empty_state;
 
     #[test]
     fn missing_default_sender_is_model_not_found() {

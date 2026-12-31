@@ -145,7 +145,7 @@ impl Case {
             })
             .collect();
         assert_eq!(direct_calls, self.expected.calls, "{context}: direct");
-        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let matcher = ToolCallingMatcher::new_with_format(ToolChoice::Auto, None, None).unwrap();
         let (content, calls) = matcher
             .get_call_with_content(text)
             .unwrap_or_else(|err| panic!("{context}: {err}"));
@@ -185,7 +185,13 @@ impl Case {
         response
     }
 
-    fn stream(&self, chunks: &[&[u8]], as_text: bool, context: &str) -> Response {
+    fn stream(
+        &self,
+        chunks: &[&[u8]],
+        as_text: bool,
+        context: &str,
+        mut emit: impl FnMut(&ToolCallParse, Option<String>),
+    ) -> Response {
         let mut state = self.state();
         let mut tags = TagReasoningContext::new_think_tags();
         let native = state.has_reasoning();
@@ -205,15 +211,14 @@ impl Case {
                 tags.finalize();
                 state.finalize();
             }
+            let reasoning = if native {
+                state.reasoning_delta()
+            } else {
+                tags.get_reasoning_delta()
+            };
             let content = if native {
-                output
-                    .reasoning
-                    .push_str(&state.reasoning_delta().unwrap_or_default());
                 state.content_delta()
             } else {
-                output
-                    .reasoning
-                    .push_str(&tags.get_reasoning_delta().unwrap_or_default());
                 pending.push_str(&tags.get_content_delta().unwrap_or_default());
                 // The text strategy is stateless. Hold potential markup through the last parallel call.
                 if !done && pending.contains(['<', '[']) {
@@ -228,6 +233,10 @@ impl Case {
             let delta = state
                 .parse_streaming(content, "", None, !native, done)
                 .unwrap_or_else(|err| panic!("{context}: {err}"));
+            output
+                .reasoning
+                .push_str(reasoning.as_deref().unwrap_or_default());
+            emit(&delta, reasoning);
             output.append(delta, context);
             assert!(
                 self.expected.content.starts_with(&output.content),
@@ -257,7 +266,7 @@ fn streaming_chunk_invariance() {
                 let unit = if as_text { "chars" } else { "bytes" };
                 let check = |chunks: &[&[u8]], schedule: &str| {
                     let context = format!("{label} {unit} {schedule}");
-                    let streamed = case.stream(chunks, as_text, &context);
+                    let streamed = case.stream(chunks, as_text, &context, |_, _| {});
                     assert_eq!(streamed, case.expected, "{context}: fixture");
                     assert_eq!(streamed, complete, "{context}: complete");
                 };
@@ -269,4 +278,57 @@ fn streaming_chunk_invariance() {
             }
         }
     }
+}
+
+#[cfg(feature = "streaming-test-utils")]
+pub struct Fixture {
+    pub label: String,
+    pub deltas: Vec<crate::Delta>,
+    pub content: String,
+    pub reasoning: String,
+    pub calls: Vec<(String, Value)>,
+}
+
+#[cfg(feature = "streaming-test-utils")]
+pub fn fixtures() -> Vec<Fixture> {
+    let mut fixtures = Vec::new();
+    for parser in PARSERS.iter() {
+        for &(syntax, template) in templates(parser.format()) {
+            let case = Case::new(parser.format(), syntax, template);
+            let label = format!("{:?} {syntax:?}", case.format);
+            let complete = case.complete(parser.as_ref(), &label);
+            for (source, size) in [("whole", case.input.len()), ("bytewise", 1)] {
+                let mut deltas = Vec::new();
+                let bytes: Vec<_> = case.input.as_bytes().chunks(size).collect();
+                let streamed = case.stream(&bytes, false, &label, |parsed, reasoning| {
+                    let content = parsed.content.clone().filter(|s| !s.is_empty());
+                    let tool_calls =
+                        (!parsed.tool_calls.is_empty()).then(|| parsed.tool_calls.clone());
+                    if content.is_some() || reasoning.is_some() || tool_calls.is_some() {
+                        deltas.push(crate::Delta {
+                            role: "assistant".into(),
+                            audio: None,
+                            content,
+                            reasoning_content: reasoning,
+                            tool_calls,
+                        });
+                    }
+                });
+                assert_eq!(streamed, complete, "{label} {source}");
+                fixtures.push(Fixture {
+                    label: format!("{label} {source}"),
+                    deltas,
+                    content: case.expected.content.clone(),
+                    reasoning: case.expected.reasoning.clone(),
+                    calls: case
+                        .expected
+                        .calls
+                        .iter()
+                        .map(|c| (c.name.clone(), c.arguments.clone()))
+                        .collect(),
+                });
+            }
+        }
+    }
+    fixtures
 }

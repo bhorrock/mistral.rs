@@ -1,7 +1,7 @@
 const FIXED: &[usize] = &[1, 2, 3, 5, 7, 11, 23, 1000];
 const VARIABLE: &[&[usize]] = &[&[1, 7, 2, 11, 3], &[23, 2, 5, 1, 3, 1, 7]];
 
-pub(crate) fn for_each_chunking<T>(
+pub fn for_each_chunking<T>(
     input: &[T],
     is_boundary: impl Fn(usize) -> bool,
     mut check: impl FnMut(&[&[T]], &str),

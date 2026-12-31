@@ -265,5 +265,7 @@ pub mod skills;
 pub mod speech_generation;
 pub mod streaming;
 pub mod types;
+#[cfg(test)]
+mod unicode_sse;
 pub mod util;
 pub mod video;

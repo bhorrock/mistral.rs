@@ -280,5 +280,5 @@ fn strip_delimited_segments(message: &str, start: &str, end: &str) -> String {
     out
 }
 
-#[cfg(test)]
-mod unicode;
+#[cfg(any(test, feature = "streaming-test-utils"))]
+pub(crate) mod unicode;

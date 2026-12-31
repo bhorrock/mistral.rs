@@ -1,17 +1,27 @@
-use super::{extract_model_specific_message, ToolCallFormat, ToolFormatParser, PARSERS};
+use super::ToolCallFormat;
+#[cfg(test)]
+use super::{extract_model_specific_message, ToolFormatParser, PARSERS};
+#[cfg(test)]
 use crate::tools::{CalledFunctionParameters, ToolCallResponse, ToolCallingMatcher, ToolChoice};
 
+#[cfg(test)]
 const MINICPM5: &[&str] = &[
     r#"<function name="echo"><param name="v">@</param></function>"#,
     r#"<function name="echo"><param name="v"><![CDATA[@]]></param></function>"#,
 ];
+#[cfg(test)]
 const ESCAPED: &str = r"\u00e9\ud83d\ude00";
+#[cfg(test)]
 const DECODED: &str = "\u{e9}\u{1f600}";
 const MIXED: &str =
     "caf\u{e9} e\u{301} \u{4e2d} \u{639}\u{631}\u{628} \u{1f469}\u{200d}\u{1f4bb} \u{fffd}";
+#[cfg(test)]
 const COLLISION_BASES: [u32; 3] = [0x400, 0x4e00, 0x1f600];
+#[cfg(test)]
 const DELIMITERS: &[u8] = br#"()[]{}<>,:='"\|/"#;
+#[cfg(test)]
 const BRACKET_LIMIT: usize = 50;
+#[cfg(test)]
 const KEY_LIMIT: usize = 80;
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +65,7 @@ fn templates(format: ToolCallFormat) -> &'static [(Syntax, &'static str)] {
     }
 }
 
+#[cfg(test)]
 fn assert_call(json: &str, expected: &str, message: &str) {
     let call = if json.starts_with('[') {
         let [call]: [CalledFunctionParameters; 1] = serde_json::from_str(json).unwrap();
@@ -70,6 +81,7 @@ fn assert_call(json: &str, expected: &str, message: &str) {
     );
 }
 
+#[cfg(test)]
 fn assert_response(calls: &[ToolCallResponse], expected: &str, context: &str) {
     assert_eq!(calls.len(), 1, "{context}");
     assert_eq!(calls[0].function.name, "echo", "{context}");
@@ -77,6 +89,7 @@ fn assert_response(calls: &[ToolCallResponse], expected: &str, context: &str) {
     assert_eq!(args, serde_json::json!({"v": expected}), "{context}");
 }
 
+#[cfg(test)]
 fn check_call(
     parser: &dyn ToolFormatParser,
     matcher: &ToolCallingMatcher,
@@ -103,6 +116,7 @@ fn render(syntax: Syntax, template: &str, value: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn unicode_values() -> Vec<String> {
     let mut values = vec![
         "ascii".to_owned(),
@@ -228,4 +242,4 @@ fn malformed_gemma_arguments_cross_diagnostic_limits() {
     }
 }
 
-mod streaming;
+pub(crate) mod streaming;
