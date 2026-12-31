@@ -1,7 +1,5 @@
 use super::{extract_model_specific_message, ToolCallFormat, ToolFormatParser, PARSERS};
-use crate::tools::{
-    CalledFunctionParameters, ToolCallResponse, ToolCallState, ToolCallingMatcher, ToolChoice,
-};
+use crate::tools::{CalledFunctionParameters, ToolCallResponse, ToolCallingMatcher, ToolChoice};
 
 const ESCAPED: &str = r"\u00e9\ud83d\ude00";
 const DECODED: &str = "\u{e9}\u{1f600}";
@@ -12,7 +10,7 @@ const DELIMITERS: &[u8] = br#"()[]{}<>,:='"\|/"#;
 const BRACKET_LIMIT: usize = 50;
 const KEY_LIMIT: usize = 80;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Syntax {
     Json,
     Quoted,
@@ -204,40 +202,4 @@ fn malformed_gemma_arguments_cross_diagnostic_limits() {
     }
 }
 
-#[test]
-fn streaming_preserves_every_byte_split() {
-    let tools: [crate::Tool; 1] = serde_json::from_value(serde_json::json!([
-        {"type":"function", "function":{"name":"echo"}}
-    ]))
-    .unwrap();
-    for (format, message) in [
-        (ToolCallFormat::Atem, " to=self<|message|>@<|eom|><|start|>assistant to=user<|message|>@<|eom|><|start|>assistant"),
-        (ToolCallFormat::Inkling, "<|message_model|><|content_thinking|>@<|end_message|><|message_model|><|content_text|>@<|end_message|>"),
-    ] {
-        let (syntax, template) = templates(format)[0];
-        let mut message = message.replace('@', MIXED);
-        message.push_str(&render(syntax, template, MIXED));
-        let bytes = message.as_bytes();
-        let check = |chunks: &mut dyn Iterator<Item = &[u8]>, context: &str| {
-            let mut state = ToolCallState::new(ToolChoice::Auto, Some(&tools), Some(format)).unwrap();
-            let mut content = String::new();
-            let mut reasoning = String::new();
-            for chunk in chunks {
-                state.observe_token(0, chunk);
-                content.push_str(&state.content_delta().unwrap_or_default());
-                reasoning.push_str(&state.reasoning_delta().unwrap_or_default());
-                assert!(MIXED.starts_with(&content), "{context}: {content:?}");
-                assert!(MIXED.starts_with(&reasoning), "{context}: {reasoning:?}");
-            }
-            let parsed = state.finalize_for_response("", None, None, None).unwrap();
-            assert_response(&parsed.tool_calls, MIXED, context);
-            assert_eq!(content, MIXED, "{context}");
-            assert_eq!(reasoning, MIXED, "{context}");
-        };
-        check(&mut bytes.chunks(1), &format!("{format:?} byte by byte"));
-        for split in 0..=bytes.len() {
-            let (left, right) = bytes.split_at(split);
-            check(&mut [left, right].into_iter(), &format!("{format:?} split at {split}"));
-        }
-    }
-}
+mod streaming;
