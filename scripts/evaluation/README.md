@@ -138,3 +138,30 @@ seconds divided by vLLM seconds) was 18.71. Each length was timed once
 with different engines, weights and precision. These measurements cannot
 isolate the effect of any one variable. No NVFP4 observations were collected
 at 28,672 or 32,768 in this run.
+
+### Independent replay on DGX Spark with vLLM BF16
+
+The [BF16 replay](nemotron-vllm-bf16-middle.csv) used the same middle
+placement and request reconstruction as the NVFP4 run. The server reported
+`nemotron-decision-bf16` and a 32,769-token limit. All ten input counts
+matched, including 32,768. The recipe requested the pinned BF16 revision
+above. The console output alone does not verify the loaded revision or dtype.
+
+vLLM BF16 and both mistral.rs FP16 runs got the same six cases right and
+the same four wrong. From 25,216 to 25,344 tokens, vLLM P(red) fell from
+0.994195 to 0.194005. At 25,344 that was within 0.000083 of the reported
+CUDA FP16 value, but vLLM chose blue and Metal chose green. All three
+briefly recovered at 26,624. Here vLLM P(red) was 0.340416, the largest
+absolute difference from CUDA FP16 (6.49 percentage points).
+
+On the seven lengths shared with NVFP4, vLLM BF16 scored 5/7 and vLLM
+NVFP4 scored 7/7. The failure pattern extends beyond mistral.rs. These
+runs do not isolate the effect of quantization, checkpoint differences
+or prompt content. Verify loaded revisions and replay the transition
+with other filler seeds while holding the color pair fixed before
+generalizing the result.
+
+The median of the ten paired latency ratios (mistral.rs CUDA FP16 seconds
+divided by vLLM BF16 seconds) was 15.99. At 32,768 the respective times
+were 226.7 and 12.45 seconds. This comparison uses one timed observation
+per length and different execution precisions.
