@@ -10,8 +10,6 @@ use serde_json::{json, Value};
 const CONTENT: &str = "caf\u{e9}\u{1f4bb}\u{4e2d}";
 const REASONING: &str = "e\u{301}\u{200d}\u{1f469}\u{639}";
 const SECOND: &str = "\u{429}\u{4e2d}\u{1f680}";
-const FIXED: &[usize] = &[1, 2, 3, 5, 7, 11, 23, 1000];
-const VARIABLE: &[&[usize]] = &[&[1, 7, 2, 11, 3], &[23, 2, 5, 1, 3, 1, 7]];
 
 #[derive(Debug, PartialEq)]
 struct Call {
@@ -263,33 +261,11 @@ fn streaming_chunk_invariance() {
                     assert_eq!(streamed, case.expected, "{context}: fixture");
                     assert_eq!(streamed, complete, "{context}: complete");
                 };
-                check(&[bytes], "whole");
-                let boundaries: Vec<_> = (0..=bytes.len())
-                    .filter(|&i| !as_text || case.input.is_char_boundary(i))
-                    .collect();
-                for &split in &boundaries {
-                    check(
-                        &[&bytes[..split], &bytes[split..]],
-                        &format!("split at {split}"),
-                    );
-                }
-                for sizes in FIXED
-                    .iter()
-                    .map(std::slice::from_ref)
-                    .chain(VARIABLE.iter().copied())
-                {
-                    let mut chunks = Vec::new();
-                    let mut start = 0;
-                    for size in sizes.iter().cycle() {
-                        let end = (start + size).min(boundaries.len() - 1);
-                        chunks.push(&bytes[boundaries[start]..boundaries[end]]);
-                        if end == boundaries.len() - 1 {
-                            break;
-                        }
-                        start = end;
-                    }
-                    check(&chunks, &format!("sizes {sizes:?}"));
-                }
+                crate::test_chunks::for_each_chunking(
+                    bytes,
+                    |i| !as_text || case.input.is_char_boundary(i),
+                    check,
+                );
             }
         }
     }
