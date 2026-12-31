@@ -115,3 +115,26 @@ python3 -m scripts.evaluation.boundary \
   --targets 16384 16385 24576 25088 25216 25344 25600 26624 28672 32768 \
   --resolution 0 --output ../decision-boundary-middle
 ```
+
+### Independent replay on DGX Spark with vLLM NVFP4
+
+The [seven NVFP4 requests](nemotron-vllm-nvfp4-middle.csv) used the existing
+`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` service on the GB10. The
+dedicated image reported vLLM `0.35.0rc1.dev724+g910d7541d`. The loaded
+checkpoint revision was unverified. The CSV preserves console precision and
+request order.
+
+The replay regenerated each case from the CUDA observation's word count and
+settings, checked its harness fingerprint, then sent the state and questions
+to `/v1/systemone` with the vLLM model ID. It omitted the harness's
+`set_size` field. All seven reported input counts matched the targets.
+vLLM reported one output token per request. Matching counts alone cannot
+establish identical token IDs or attention layouts.
+
+vLLM selected red on 7/7 requests and mistral.rs FP16 on 5/7. At 25,344
+tokens P(red) was 0.991756 versus 0.194088. At 25,600 it was 0.992746
+versus 0.198672. The median of the seven paired latency ratios (mistral.rs
+seconds divided by vLLM seconds) was 18.71. Each length was timed once
+with different engines, weights and precision. These measurements cannot
+isolate the effect of any one variable. No NVFP4 observations were collected
+at 28,672 or 32,768 in this run.

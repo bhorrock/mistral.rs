@@ -1,0 +1,8 @@
+tokens,p_red,selected,correct,seconds,input_tokens,output_tokens
+25216,0.982499,red,true,7.29,25216,1
+25344,0.991756,red,true,7.14,25344,1
+25088,0.992380,red,true,7.05,25088,1
+25600,0.992746,red,true,7.31,25600,1
+26624,0.981067,red,true,7.76,26624,1
+24576,0.995348,red,true,7.30,24576,1
+16384,0.996673,red,true,3.46,16384,1
