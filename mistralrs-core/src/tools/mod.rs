@@ -90,19 +90,15 @@ where
     d.deserialize_any(ArgVisitor)
 }
 
-/// Fixup potentially broken JSON
-/// 1) allow/handle arguments as maps in quotations
-fn fix_broken_json(raw: &str) -> anyhow::Result<String> {
-    // Only apply the fix if the first pattern matches - otherwise we might corrupt valid JSON
-    // where arguments is a properly escaped string containing `}`
-    if raw.contains(r#""arguments":"{"#) {
-        // 1) Delete the opening quote that shouldn't be there
+fn fix_broken_json(raw: String) -> String {
+    // Valid stringified arguments and unfinished prefixes must reach flexible_args unchanged.
+    if raw.contains(r#""arguments":"{"#)
+        && serde_json::from_str::<serde::de::IgnoredAny>(&raw).is_err_and(|err| err.is_syntax())
+    {
         let tmp = raw.replacen(r#""arguments":"{"#, r#""arguments":{"#, 1);
-        // 2) Delete the closing quote that matches it
-        let fixed = tmp.replacen(r#"}"}"#, r#"}}"#, 1);
-        Ok(fixed)
+        tmp.replacen(r#"}"}"#, r#"}}"#, 1)
     } else {
-        Ok(raw.to_string())
+        raw
     }
 }
 
@@ -203,7 +199,7 @@ impl ToolCallingMatcher {
         }
         let raw_prefix = message_prefix;
         let message_prefix = process_model_specific_message(message_prefix)?;
-        let message_prefix = fix_broken_json(&message_prefix).map_err(candle_core::Error::msg)?;
+        let message_prefix = fix_broken_json(message_prefix);
 
         // Check if the prefix could be a JSON serialization of any of the following types.
         let (could_be_tool, is_complete_tool) = [
@@ -250,7 +246,7 @@ impl ToolCallingMatcher {
             } else {
                 (process_model_specific_message(message)?, None)
             };
-        let message = fix_broken_json(&message)?;
+        let message = fix_broken_json(message);
 
         let mut calls = if let Ok(deser) =
             serde_json::from_str::<CalledFunctionParameters>(&message)
@@ -441,6 +437,50 @@ mod tests {
                 strict: None,
             },
         }
+    }
+
+    #[test]
+    fn preserves_stringified_arguments_during_streaming_and_extraction() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        for args in [
+            json!({}),
+            json!({"v": "caf\u{e9} }", "nested": {"a": [1, 2]}}),
+        ] {
+            let call = json!({"name": "echo", "arguments": args.to_string()}).to_string();
+            for (end, _) in call.char_indices().skip(1) {
+                let prefix = &call[..end];
+                assert_eq!(
+                    matcher.prefix_could_be_tool(prefix).unwrap(),
+                    (true, false),
+                    "{prefix}"
+                );
+            }
+            assert_eq!(matcher.prefix_could_be_tool(&call).unwrap(), (false, true));
+            for message in [format!("<tool_call>{call}</tool_call>"), call] {
+                let calls = matcher.get_call(&message).unwrap();
+                assert_eq!(calls.len(), 1);
+                let actual: Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+                assert_eq!(actual, args);
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_braced_text_in_a_parameter_named_arguments() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let message = r#"{"name":"echo","arguments":{"arguments":"{literal}"}}"#;
+        let calls = matcher.get_call(message).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, r#"{"arguments":"{literal}"}"#);
+    }
+
+    #[test]
+    fn repairs_unescaped_object_inside_argument_quotes() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let message = r#"{"name":"echo","arguments":"{"v":"hello"}"}"#;
+        let calls = matcher.get_call(message).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].function.arguments, r#"{"v":"hello"}"#);
     }
 
     #[test]
