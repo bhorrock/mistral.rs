@@ -203,3 +203,42 @@ fn malformed_gemma_arguments_cross_diagnostic_limits() {
 }
 
 mod streaming;
+
+#[test]
+#[ignore = "Liquid drops the backslash on Unicode escapes in quoted arguments"]
+fn liquid_quoted_unicode_escapes() {
+    let message = templates(ToolCallFormat::Liquid)[0]
+        .1
+        .replace('@', &format!(r#""{ESCAPED}""#));
+    let (json, _) = extract_model_specific_message(&message).unwrap().unwrap();
+    assert_call(&json, DECODED, &message);
+}
+
+#[test]
+#[ignore = "JSON repair changes valid stringified arguments before deserialization"]
+fn stringified_arguments() {
+    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+    let counts = ["ascii", MIXED].map(|v| {
+        let arg = serde_json::json!({"v":v}).to_string();
+        let body = serde_json::json!({"name":"echo","arguments":arg});
+        matcher
+            .get_call(&format!("<tool_call>{body}</tool_call>"))
+            .unwrap()
+            .len()
+    });
+    assert_eq!(counts, [1, 1]);
+}
+
+#[test]
+#[ignore = "Mistral Nemo removes the array brackets around parallel calls"]
+fn mistral_nemo_parallel_calls() {
+    let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+    let counts = ["ascii", MIXED].map(|v| {
+        let call = serde_json::json!({"name":"echo","arguments":{"v":v}});
+        matcher
+            .get_call(&format!("[TOOL_CALLS][{call},{call}]"))
+            .unwrap()
+            .len()
+    });
+    assert_eq!(counts, [2, 2]);
+}
