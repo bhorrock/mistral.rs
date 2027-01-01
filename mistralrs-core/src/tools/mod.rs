@@ -220,8 +220,8 @@ impl ToolCallingMatcher {
             }
         })
         .unwrap_or((contains_tool_call_prefix(&message_prefix), false));
-        // Qwen emits parallel calls as consecutive blocks; keep buffering until the model closes the turn
-        if is_complete_tool && qwen_more_calls_possible(raw_prefix) {
+        // A complete call can still be followed by another block in the same turn.
+        if is_complete_tool && more_calls_possible(raw_prefix) {
             return Ok((true, false));
         }
         Ok((could_be_tool, is_complete_tool))
@@ -318,18 +318,20 @@ impl ToolCallingMatcher {
     }
 }
 
-const QWEN_TOOL_CALL_OPEN: &str = "<tool_call>";
-const QWEN_TOOL_CALL_CLOSE: &str = "</tool_call>";
-
-// True while the text after the last complete <tool_call> block is empty or an unfinished opener of the next block
-fn qwen_more_calls_possible(text: &str) -> bool {
-    let Some(last_close) = text.rfind(QWEN_TOOL_CALL_CLOSE) else {
-        return false;
-    };
-    let tail = text[last_close + QWEN_TOOL_CALL_CLOSE.len()..].trim_start();
-    tail.is_empty()
-        || QWEN_TOOL_CALL_OPEN.starts_with(tail)
-        || tail.starts_with(QWEN_TOOL_CALL_OPEN)
+fn more_calls_possible(text: &str) -> bool {
+    const DELIMITERS: [(&str, &str); 2] = [
+        ("<tool_call>", "</tool_call>"),
+        ("<|tool_call>", "<tool_call|>"),
+    ];
+    DELIMITERS.iter().any(|&(open, close)| {
+        let Some((_, tail)) = text.rsplit_once(open) else {
+            return false;
+        };
+        let Some((_, tail)) = tail.rsplit_once(close) else {
+            return true;
+        };
+        open.starts_with(tail.trim_start())
+    })
 }
 
 /// XML-style tool formats (Qwen3.5) carry every argument as text; the tool schema decides its JSON type (vLLM parity).
@@ -440,6 +442,24 @@ mod tests {
                 parameters: None,
                 strict: None,
             },
+        }
+    }
+
+    #[test]
+    fn gemma_parallel_prefix_waits_for_the_next_call() {
+        let matcher = ToolCallingMatcher::new(ToolChoice::Auto, None).unwrap();
+        let first = "<|tool_call>call:echo{v:1}<tool_call|>";
+        let second = "<|tool_call>call:repeat{v:2}<tool_call|>";
+        for end in 0..=second.len() {
+            let input = format!("{first}{}", &second[..end]);
+            assert_eq!(
+                matcher.prefix_could_be_tool(&input).unwrap(),
+                (true, false),
+                "{input}"
+            );
+            let calls = matcher.get_call(&input).unwrap();
+            assert_eq!(calls.len(), if second[..end].contains('}') { 2 } else { 1 });
+            assert_eq!(calls[0].function.name, "echo");
         }
     }
 

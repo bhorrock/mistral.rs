@@ -154,15 +154,12 @@ pub(crate) fn parse_atem_tool_calls(message: &str) -> Result<Option<Vec<AtemTool
     while let Some(offset) = message[cursor..].find(FUNCTION_CALLS_START) {
         let block_start = cursor + offset;
         let body_start = block_start + FUNCTION_CALLS_START.len();
-        let Some(body_end_offset) = message[body_start..].find(FUNCTION_CALLS_END) else {
-            return Ok(None);
-        };
-        let body_end = body_start + body_end_offset;
+        let (body, tail) = message[body_start..]
+            .split_once(FUNCTION_CALLS_END)
+            .unwrap_or((&message[body_start..], ""));
         let recipient = channel_recipient(message, block_start);
         if !matches!(recipient, Some("self" | "user")) {
-            let Some(block_calls) = parse_atem_invocations(&message[body_start..body_end])? else {
-                return Ok(None);
-            };
+            let block_calls = parse_atem_invocations(body)?;
             if let Some(recipient) = recipient {
                 if block_calls.iter().any(|call| call.name != recipient) {
                     return Err(candle_core::Error::Msg(format!(
@@ -172,7 +169,7 @@ pub(crate) fn parse_atem_tool_calls(message: &str) -> Result<Option<Vec<AtemTool
             }
             calls.extend(block_calls);
         }
-        cursor = body_end + FUNCTION_CALLS_END.len();
+        cursor = message.len() - tail.len();
     }
 
     Ok((!calls.is_empty()).then_some(calls))
@@ -283,13 +280,13 @@ fn schema_accepts_non_string_value(schema: &Value, value: &Value) -> bool {
     }
 }
 
-fn parse_atem_invocations(body: &str) -> Result<Option<Vec<AtemToolCall>>> {
+fn parse_atem_invocations(body: &str) -> Result<Vec<AtemToolCall>> {
     let mut calls = Vec::new();
     let mut cursor = 0;
     while let Some(offset) = body[cursor..].find(INVOKE_START) {
         let tag_start = cursor + offset;
         let Some(tag_end_offset) = body[tag_start..].find('>') else {
-            return Ok(None);
+            break;
         };
         let tag_end = tag_start + tag_end_offset;
         let Some(name) = tag_attribute(&body[tag_start..=tag_end], "name") else {
@@ -299,7 +296,7 @@ fn parse_atem_invocations(body: &str) -> Result<Option<Vec<AtemToolCall>>> {
         };
         let body_start = tag_end + 1;
         let Some(body_end_offset) = body[body_start..].find(INVOKE_END) else {
-            return Ok(None);
+            break;
         };
         let body_end = body_start + body_end_offset;
         let arguments = parse_atem_parameters(&body[body_start..body_end])?;
@@ -310,7 +307,7 @@ fn parse_atem_invocations(body: &str) -> Result<Option<Vec<AtemToolCall>>> {
         cursor = body_end + INVOKE_END.len();
     }
 
-    Ok((!calls.is_empty()).then_some(calls))
+    Ok(calls)
 }
 
 fn channel_recipient(message: &str, block_start: usize) -> Option<&str> {
@@ -798,6 +795,22 @@ mod tests {
         let message = " to=search<|message|><atem:function_calls><atem:invoke name=\"get_weather\"></atem:invoke></atem:function_calls>";
         let error = parse_atem_tool_calls(message).unwrap_err().to_string();
         assert!(error.contains("recipient `search`"));
+    }
+
+    #[test]
+    fn retains_only_closed_invocations_in_an_open_wrapper() {
+        let first = concat!(
+            r#"<atem:function_calls><atem:invoke name="echo"><atem:parameter name="v">"#,
+            "\u{4e2d}</atem:parameter></atem:invoke>"
+        );
+        let next = r#"<atem:invoke name="other"><atem:parameter name="v">partial"#;
+        for end in 0..=next.len() {
+            let input = format!("{first}{}", &next[..end]);
+            let calls = parse_atem_tool_calls(&input).unwrap().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "echo");
+            assert_eq!(calls[0].arguments["v"], "\u{4e2d}");
+        }
     }
 
     #[test]
