@@ -112,6 +112,15 @@ fn append_hidden_stop(mut text: Option<String>, hidden_stop: Option<&str>) -> Op
     text
 }
 
+fn tool_finish_reason(reason: StopReason) -> StopReason {
+    match reason {
+        StopReason::Eos | StopReason::StopTok(_) | StopReason::StopString { .. } => {
+            StopReason::ToolCalls
+        }
+        other => other,
+    }
+}
+
 fn response_stop_sequence(reason: Option<StopReason>, hidden_stop: Option<&str>) -> Option<String> {
     match reason {
         Some(StopReason::StopString { .. }) => hidden_stop.map(str::to_string),
@@ -240,7 +249,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
         if let Some(ref mut state) = seq.tool_call_state {
             let (_tool_use_still_possible, tool_use_is_done) = state.prefix_status(d.as_str())?;
 
-            if tool_use_is_done && state.stops_after_complete_tool_call() {
+            if is_done.is_none() && tool_use_is_done && state.stops_after_complete_tool_call() {
                 if let Ok(tools) = state.complete_if_tool_call(d.as_str()) {
                     if !tools.is_empty() {
                         seq.set_state(SequenceState::Done(StopReason::Eos));
@@ -375,7 +384,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                         let parsed_tool_use_is_done = parsed.tool_use_is_done;
                         let _parsed_tool_use_still_possible = parsed.tool_use_still_possible;
                         if parsed_tool_use_is_done || !parsed.tool_calls.is_empty() {
-                            is_done = Some(StopReason::ToolCalls);
+                            is_done = Some(tool_finish_reason(is_done.unwrap_or(StopReason::Eos)));
                         }
                         parsed.tool_calls
                     } else {
@@ -648,7 +657,7 @@ pub(crate) async fn finish_or_add_toks_to_seq(
                 let reasoning_content = parsed.reasoning_content;
 
                 if !tool_calls.is_empty() {
-                    reason = StopReason::ToolCalls;
+                    reason = tool_finish_reason(reason);
                 }
 
                 let audio_only = seq
@@ -1757,6 +1766,18 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
         );
         Arc::new(tokenizer)
+    }
+
+    #[test]
+    fn recovered_calls_preserve_interrupted_finish_reasons() {
+        for reason in [
+            StopReason::Length(8),
+            StopReason::ModelLength(16),
+            StopReason::Canceled,
+        ] {
+            assert_eq!(tool_finish_reason(reason), reason);
+        }
+        assert_eq!(tool_finish_reason(StopReason::Eos), StopReason::ToolCalls);
     }
 
     #[test]
